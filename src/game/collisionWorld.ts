@@ -31,20 +31,32 @@ export interface FloorHit {
 
 const WALKABLE_MIN_NY = 0.54; // Up to ~57 deg slopes are walkable
 
+export interface WallResolution {
+  x: number;
+  z: number;
+  hitWall: boolean;
+  wallNx: number;
+  wallNz: number;
+}
+
 export class CollisionWorld {
   private cellSize = 2.5;
   private grid = new Map<string, number[]>();
   private triangles: CollisionTriangle[] = [];
   public pickableMeshes: THREE.Object3D[] = [];
+  public solidMeshes: THREE.Object3D[] = [];
 
   private cellKey(ix: number, iz: number): string {
     return `${ix},${iz}`;
   }
 
-  public addMesh(mesh: THREE.Mesh, pickable = true): void {
+  public addMesh(mesh: THREE.Mesh, pickable = true, isWater = false): void {
     mesh.updateWorldMatrix(true, false);
     if (pickable) {
       this.pickableMeshes.push(mesh);
+    }
+    if (!isWater) {
+      this.solidMeshes.push(mesh);
     }
 
     const geometry = mesh.geometry;
@@ -274,8 +286,30 @@ export class CollisionWorld {
     stepClearance: number,
     charHeight: number
   ): { x: number; z: number } {
+    const res = this.resolveHorizontalCylinderDetailed(
+      x,
+      footY,
+      z,
+      radius,
+      stepClearance,
+      charHeight
+    );
+    return { x: res.x, z: res.z };
+  }
+
+  public resolveHorizontalCylinderDetailed(
+    x: number,
+    footY: number,
+    z: number,
+    radius: number,
+    stepClearance: number,
+    charHeight: number
+  ): WallResolution {
     let curX = x;
     let curZ = z;
+    let accumNx = 0;
+    let accumNz = 0;
+    let hitWall = false;
 
     const minBodyY = footY + stepClearance;
     const maxBodyY = footY + charHeight;
@@ -328,16 +362,24 @@ export class CollisionWorld {
               const distSq = dx * dx + dz * dz;
 
               if (distSq < radius * radius) {
+                hitWall = true;
                 const dist = Math.sqrt(distSq);
                 if (dist > 1e-5) {
                   const push = radius - dist;
-                  curX += (dx / dist) * push;
-                  curZ += (dz / dist) * push;
+                  const nx = dx / dist;
+                  const nz = dz / dist;
+                  curX += nx * push;
+                  curZ += nz * push;
+                  accumNx += nx * push;
+                  accumNz += nz * push;
                 } else {
-                  // Fallback push along horizontal triangle normal
                   const nLen = Math.hypot(tri.nx, tri.nz) || 1;
-                  curX += (tri.nx / nLen) * radius * 0.5;
-                  curZ += (tri.nz / nLen) * radius * 0.5;
+                  const nx = tri.nx / nLen;
+                  const nz = tri.nz / nLen;
+                  curX += nx * radius * 0.5;
+                  curZ += nz * radius * 0.5;
+                  accumNx += nx;
+                  accumNz += nz;
                 }
               }
             }
@@ -346,7 +388,39 @@ export class CollisionWorld {
       }
     }
 
-    return { x: curX, z: curZ };
+    const nMag = Math.hypot(accumNx, accumNz);
+    return {
+      x: curX,
+      z: curZ,
+      hitWall,
+      wallNx: nMag > 1e-5 ? accumNx / nMag : 0,
+      wallNz: nMag > 1e-5 ? accumNz / nMag : 1,
+    };
+  }
+
+  /**
+   * Raycasts against steep solid obstacles (cliffs, boulders, stone piers, posts)
+   * for the scrappy rope-hook and line-of-sight checks.
+   */
+  public raycastSolidWall(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxDist: number
+  ): { point: THREE.Vector3; normal: THREE.Vector3; dist: number } | null {
+    const ray = new THREE.Raycaster(origin, dir.clone().normalize(), 0.15, maxDist);
+    const hits = ray.intersectObjects(this.solidMeshes, false);
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      if (!h.face) continue;
+      const worldNormal = h.face.normal
+        .clone()
+        .transformDirection(h.object.matrixWorld)
+        .normalize();
+      if (Math.abs(worldNormal.y) < 0.54) {
+        return { point: h.point.clone(), normal: worldNormal, dist: h.distance };
+      }
+    }
+    return null;
   }
 }
 
