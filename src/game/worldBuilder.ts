@@ -215,7 +215,7 @@ export function buildPrototypeWorld(
   waterMesh.receiveShadow = true;
   mapGroup.add(waterMesh);
   // Register sea plane as floor below MIN_SAFE_LAND_Y so cliff-edge safety knows where ocean is
-  collision.addMesh(waterMesh, false);
+  collision.addMesh(waterMesh, false, true);
 
   // =========================================================================
   // 2. CENTRAL CROSSROADS MEADOW (y = 0.6)
