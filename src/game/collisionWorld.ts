@@ -39,6 +39,12 @@ export interface WallResolution {
   wallNz: number;
 }
 
+export interface LedgeLanding {
+  x: number;
+  y: number;
+  z: number;
+}
+
 export class CollisionWorld {
   private cellSize = 2.5;
   private grid = new Map<string, number[]>();
@@ -140,10 +146,6 @@ export class CollisionWorld {
     }
   }
 
-  /**
-   * Returns all walkable floor hits directly at (x, z) sorted from highest Y to lowest Y,
-   * and checks overhead ceilings so underpasses/bridges work accurately.
-   */
   private samplePointColumn(x: number, z: number): { floors: FloorHit[]; ceilings: number[] } {
     const gx = Math.floor(x / this.cellSize);
     const gz = Math.floor(z / this.cellSize);
@@ -159,7 +161,6 @@ export class CollisionWorld {
         continue;
       }
 
-      // 2D barycentric in XZ plane
       const v0x = tri.bx - tri.ax;
       const v0z = tri.bz - tri.az;
       const v1x = tri.cx - tri.ax;
@@ -189,17 +190,12 @@ export class CollisionWorld {
     return { floors, ceilings };
   }
 
-  /**
-   * Finds the best valid supporting floor near (x, z) for an entity whose feet are at refFootY.
-   * Respects maxY (e.g. refFootY + maxStepUp) and ensures >= minHeadroom clearance above the floor.
-   */
   public findSupportingFloor(
     x: number,
     z: number,
     maxAllowedY: number,
     minHeadroom = 1.7
   ): FloorHit | null {
-    // Sample center plus 4 slight foot-pad offsets so thin seams or stair edges feel solid
     const offsets = [
       [0, 0],
       [0.16, 0],
@@ -219,7 +215,6 @@ export class CollisionWorld {
         const candidate = floors[f];
         if (candidate.y > maxAllowedY) continue;
 
-        // Check headroom against downward-facing ceilings or higher floors directly above
         let blockedByCeiling = false;
         for (let c = 0; c < ceilings.length; c++) {
           const cy = ceilings[c];
@@ -251,8 +246,39 @@ export class CollisionWorld {
   }
 
   /**
-   * Finds the lowest ceiling underside above footY at (x, z) to clamp upward jumps under bridges.
+   * Checks slightly past a steep cliff wall (opposite wallNormal) to find a climbable/grappleable
+   * upper terrace or bridge deck so Auto Ledge-Mantle and 3D Grapple-Vaults land smoothly on top!
    */
+  public findLedgeTopAbove(
+    wallX: number,
+    wallZ: number,
+    intoWallX: number,
+    intoWallZ: number,
+    minY: number,
+    maxY: number,
+    minHeadroom = 1.65
+  ): LedgeLanding | null {
+    const len = Math.hypot(intoWallX, intoWallZ);
+    if (len < 1e-4) return null;
+    const dx = intoWallX / len;
+    const dz = intoWallZ / len;
+
+    const depths = [0.55, 0.95, 1.35];
+    for (const d of depths) {
+      const sx = wallX + dx * d;
+      const sz = wallZ + dz * d;
+      const floor = this.findSupportingFloor(sx, sz, maxY, minHeadroom);
+      if (floor && floor.y >= minY && floor.y <= maxY && floor.y >= -0.85) {
+        // Verify landing point isn't wedged inside a wall or rock
+        const check = this.resolveHorizontalCylinderDetailed(sx, floor.y, sz, 0.34, 0.35, 1.6);
+        if (!check.hitWall || Math.hypot(check.x - sx, check.z - sz) < 0.45) {
+          return { x: check.x, y: floor.y, z: check.z };
+        }
+      }
+    }
+    return null;
+  }
+
   public findCeilingAbove(x: number, z: number, footY: number): number | null {
     const { floors, ceilings } = this.samplePointColumn(x, z);
     let lowestCeiling: number | null = null;
@@ -273,11 +299,6 @@ export class CollisionWorld {
     return lowestCeiling;
   }
 
-  /**
-   * Resolves horizontal cylinder-vs-wall collisions against non-walkable steep triangles
-   * across the character's torso height range [footY + stepClearance .. footY + height].
-   * Allows smooth wall sliding along any 3D cliff, stair wall, boulder, or bridge pier.
-   */
   public resolveHorizontalCylinder(
     x: number,
     footY: number,
@@ -319,7 +340,6 @@ export class CollisionWorld {
       footY + charHeight - 0.1,
     ];
 
-    // 2 iterations ensure crisp corner resolution where two walls meet
     for (let iter = 0; iter < 2; iter++) {
       const gx0 = Math.floor((curX - radius - 0.1) / this.cellSize);
       const gx1 = Math.floor((curX + radius + 0.1) / this.cellSize);
@@ -400,14 +420,14 @@ export class CollisionWorld {
 
   /**
    * Raycasts against steep solid obstacles (cliffs, boulders, stone piers, posts)
-   * for the scrappy rope-hook and line-of-sight checks.
+   * along any 3D direction vector for the rope-hook.
    */
   public raycastSolidWall(
     origin: THREE.Vector3,
     dir: THREE.Vector3,
     maxDist: number
   ): { point: THREE.Vector3; normal: THREE.Vector3; dist: number } | null {
-    const ray = new THREE.Raycaster(origin, dir.clone().normalize(), 0.15, maxDist);
+    const ray = new THREE.Raycaster(origin, dir.clone().normalize(), 0.18, maxDist);
     const hits = ray.intersectObjects(this.solidMeshes, false);
     for (let i = 0; i < hits.length; i++) {
       const h = hits[i];
@@ -416,7 +436,7 @@ export class CollisionWorld {
         .clone()
         .transformDirection(h.object.matrixWorld)
         .normalize();
-      if (Math.abs(worldNormal.y) < 0.54) {
+      if (Math.abs(worldNormal.y) < 0.56) {
         return { point: h.point.clone(), normal: worldNormal, dist: h.distance };
       }
     }

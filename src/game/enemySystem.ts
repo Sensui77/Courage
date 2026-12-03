@@ -3,8 +3,9 @@ import { DontStarveCameraRig } from './cameraRig';
 import { CollisionWorld } from './collisionWorld';
 import { GameFeelSystem } from './feelSystem';
 import { sfx } from './soundEngine';
+import { HookAnchor } from './worldBuilder';
 
-export type EnemyKind = 'hound' | 'boar' | 'stalker';
+export type EnemyKind = 'hound' | 'boar' | 'stalker' | 'spitter';
 type WearLevel = 'clean' | 'scuffed' | 'tattered';
 type EnemyPose = 'idle' | 'move' | 'windup' | 'lunge' | 'stagger';
 
@@ -24,6 +25,31 @@ export interface ActiveEnemyAttack {
   canClash: boolean;
 }
 
+export interface GroundShockwaveHazard {
+  id: number;
+  origin: THREE.Vector3;
+  radius: number;
+  prevRadius: number;
+  maxRadius: number;
+  expandSpeed: number;
+  hitPlayer: boolean;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+}
+
+export interface EnemyProjectile {
+  id: number;
+  position: THREE.Vector3;
+  velocity: THREE.Vector3;
+  radius: number;
+  life: number;
+  deflected: boolean;
+  ownerId: number;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  trailAccum: number;
+}
+
 export interface StrikeSpec {
   originX: number;
   originY: number;
@@ -31,15 +57,42 @@ export interface StrikeSpec {
   dirX: number;
   dirZ: number;
   reach: number;
-  cosHalfArc: number; // e.g. Math.cos(degToRad(75)) for a 150-deg cleave, or -1 for 360 radial
+  cosHalfArc: number;
   damage: number;
   knockback: number;
   liftY: number;
   heavyBreakGuard: boolean;
+  ignoreArmor?: boolean;
+  pullInBias?: number; // 0..1: pulls wide enemies subtly inward toward strike axis (Combo Hit 2!)
   isTempoBoost: boolean;
   isHomeRun: boolean;
+  isAirSlash?: boolean;
   hitstop: number;
 }
+
+export interface StrikeResult {
+  hitCount: number;
+  clashedAttack: boolean;
+  deflectedProjectile: boolean;
+  superVolleyedBoulder: boolean;
+  hitAirborneEnemy: boolean;
+  hitAnyEnemy: boolean;
+}
+
+export type HookTarget3D =
+  | { kind: 'projectile'; projectile: EnemyProjectile; dist: number; point: THREE.Vector3 }
+  | { kind: 'enemy'; enemy: EnemyEntity; dist: number; point: THREE.Vector3 }
+  | { kind: 'boulder'; boulder: LooseBoulder; dist: number; point: THREE.Vector3 }
+  | { kind: 'totem'; totem: SparringTotem; dist: number; point: THREE.Vector3 }
+  | { kind: 'anchor'; anchor: HookAnchor; dist: number; point: THREE.Vector3 }
+  | {
+      kind: 'ledge';
+      point: THREE.Vector3;
+      landing: THREE.Vector3;
+      normal: THREE.Vector3;
+      dist: number;
+    }
+  | { kind: 'wall'; point: THREE.Vector3; normal: THREE.Vector3; dist: number };
 
 interface SpawnZone {
   x: number;
@@ -65,7 +118,6 @@ export class EnemyEntity {
   public isGrounded = true;
   public dead = false;
 
-  // AI & Combat State
   public state:
     | 'idle'
     | 'stalk'
@@ -73,7 +125,9 @@ export class EnemyEntity {
     | 'attack_active'
     | 'recover'
     | 'stagger'
-    | 'knockback' = 'idle';
+    | 'knockback'
+    | 'tethered' = 'idle';
+  public attackVariant: 'primary' | 'stomp' | 'leap' = 'primary';
   public stateTimer = 0;
   public attackCooldown = 0.8;
   public strafeSign = 1;
@@ -82,18 +136,20 @@ export class EnemyEntity {
   // Kinesthetic Game Feel Timers
   public hitFlashTimer = 0;
   public hitVibrateTimer = 0;
-  public squash = 0; // + = squashed flat/wide, - = stretched tall/thin
+  public squash = 0;
   public knockbackTimer = 0;
   public staggerTimer = 0;
   public airbornePeakY = -999;
   public alreadyBowledIds = new Set<number>();
   public wallSplattedThisFlight = false;
   public attackHitPlayerThisSwing = false;
+  public airSpiked = false;
+  public tetherBashCooldown = 0;
+  public windupTelegraphEmitted = false;
 
   private walkPhase = 0;
   private glintPhase = 0;
 
-  // Scene Meshes
   public readonly group = new THREE.Group();
   private readonly pivot = new THREE.Group();
   private readonly spriteMesh: THREE.Mesh;
@@ -121,24 +177,31 @@ export class EnemyEntity {
     if (kind === 'hound') {
       this.radius = 0.44;
       this.height = 1.25;
-      this.mass = 0.82;
-      this.maxHp = 48;
+      this.mass = 0.8;
+      this.maxHp = 50;
     } else if (kind === 'boar') {
       this.radius = 0.62;
       this.height = 1.55;
       this.mass = 1.48;
-      this.maxHp = 82;
+      this.maxHp = 88;
+    } else if (kind === 'spitter') {
+      this.radius = 0.46;
+      this.height = 1.3;
+      this.mass = 0.78;
+      this.maxHp = 44;
     } else {
       this.radius = 0.52;
       this.height = 2.15;
       this.mass = 1.62;
-      this.maxHp = 90;
+      this.maxHp = 94;
     }
     this.hp = this.maxHp;
     this.strafeSign = Math.random() < 0.5 ? -1 : 1;
 
-    const planeW = kind === 'hound' ? 1.65 : kind === 'boar' ? 2.05 : 1.95;
-    const planeH = kind === 'hound' ? 1.45 : kind === 'boar' ? 1.78 : 2.45;
+    const planeW =
+      kind === 'hound' ? 1.65 : kind === 'boar' ? 2.05 : kind === 'spitter' ? 1.65 : 1.95;
+    const planeH =
+      kind === 'hound' ? 1.45 : kind === 'boar' ? 1.78 : kind === 'spitter' ? 1.52 : 2.45;
     const planeGeo = new THREE.PlaneGeometry(planeW, planeH);
     planeGeo.translate(0, planeH * 0.5, 0);
 
@@ -153,7 +216,6 @@ export class EnemyEntity {
     this.spriteMesh.rotation.x = -0.34;
     this.pivot.add(this.spriteMesh);
 
-    // Diegetic attack-telegraph eye/jaw spark (stark crimson-white 4-point star, zero HUD!)
     this.glintMat = new THREE.MeshBasicMaterial({
       color: 0xffede0,
       transparent: true,
@@ -167,7 +229,6 @@ export class EnemyEntity {
     this.glintMesh.renderOrder = 9;
     this.pivot.add(this.glintMesh);
 
-    // Diegetic dizzy stars when staggered or wall-splatted
     this.dizzyGroup.position.set(0, planeH + 0.16, 0);
     for (let s = 0; s < 3; s++) {
       const sMat = new THREE.MeshBasicMaterial({
@@ -243,15 +304,14 @@ export class EnemyEntity {
       this.walkPhase += rawDt * horizSpeed * 2.5;
     }
 
-    // Hitstop vibration right at the point of impact!
     let vibX = 0;
     let vibZ = 0;
     if (this.hitVibrateTimer > 0) {
       const mag = 0.11;
       vibX = Math.sin(this.glintPhase * 3.1) * mag;
       vibZ = Math.cos(this.glintPhase * 2.7) * mag;
-    } else if (this.state === 'windup') {
-      const windShake = 0.045;
+    } else if (this.state === 'windup' || this.state === 'tethered') {
+      const windShake = this.state === 'tethered' ? 0.055 : 0.045;
       vibX = Math.sin(this.glintPhase * 2.4) * windShake;
       vibZ = Math.cos(this.glintPhase * 2.1) * windShake;
     }
@@ -259,21 +319,22 @@ export class EnemyEntity {
     this.group.position.set(this.position.x + vibX, this.position.y, this.position.z + vibZ);
     this.pivot.rotation.y = cameraHeading;
 
-    // Camera-relative left/right facing flip
     const camRightX = Math.cos(cameraHeading);
     const camRightZ = -Math.sin(cameraHeading);
     const dotRight = this.facingX * camRightX + this.facingZ * camRightZ;
     const flipX = dotRight >= -0.05 ? 1 : -1;
 
-    // Diegetic health state via worn/tattered ink artwork (Zero HUD!)
     const hpRatio = this.hp / this.maxHp;
     const wear: WearLevel = hpRatio > 0.62 ? 'clean' : hpRatio > 0.28 ? 'scuffed' : 'tattered';
 
     let pose: EnemyPose = 'idle';
     if (this.state === 'windup') pose = 'windup';
     else if (this.state === 'attack_active') pose = 'lunge';
-    else if (this.state === 'stagger' || this.state === 'knockback') pose = 'stagger';
-    else if (horizSpeed > 0.5 && Math.floor(this.walkPhase) % 2 === 0) pose = 'move';
+    else if (this.state === 'stagger' || this.state === 'knockback' || this.state === 'tethered') {
+      pose = 'stagger';
+    } else if (horizSpeed > 0.5 && Math.floor(this.walkPhase) % 2 === 0) {
+      pose = 'move';
+    }
 
     const tex = this.texBank[`${wear}_${pose}`];
     if (this.spriteMat.map !== tex) {
@@ -281,11 +342,11 @@ export class EnemyEntity {
       this.spriteMat.needsUpdate = true;
     }
 
-    // Crisp hit flash tint (bright parchment-crimson snap on strike)
     if (this.hitFlashTimer > 0) {
       this.spriteMat.color.setHex(0xffd8c2);
+    } else if (this.state === 'tethered') {
+      this.spriteMat.color.setHex(0xffe8d6);
     } else if (hpRatio <= 0.28) {
-      // Subtle wounded pulse when 1 hit from defeat
       const p = 0.85 + Math.sin(this.glintPhase * 0.45) * 0.12;
       this.spriteMat.color.setRGB(p, p * 0.88, p * 0.84);
     } else {
@@ -301,16 +362,15 @@ export class EnemyEntity {
       bobY = Math.abs(Math.sin(this.walkPhase * Math.PI * 0.5)) * 0.1;
       tiltZ = Math.sin(this.walkPhase * Math.PI * 0.5) * 0.08;
     } else if (this.state === 'windup') {
-      // Coil back & compress before lunging!
-      sx *= 1.16;
-      sy *= 0.82;
+      sx *= this.attackVariant === 'stomp' ? 1.24 : 1.16;
+      sy *= this.attackVariant === 'stomp' ? 0.74 : 0.82;
       tiltZ = -flipX * 0.14;
     } else if (this.state === 'attack_active') {
       sx *= 1.12;
       sy *= 0.92;
       tiltZ = flipX * 0.18;
-    } else if (this.state === 'stagger') {
-      tiltZ = Math.sin(this.glintPhase * 0.35) * 0.22;
+    } else if (this.state === 'stagger' || this.state === 'tethered') {
+      tiltZ = Math.sin(this.glintPhase * 0.35) * 0.24;
       sy *= 0.9;
     }
 
@@ -318,30 +378,37 @@ export class EnemyEntity {
     this.spriteMesh.rotation.z = tiltZ;
     this.spriteMesh.scale.set(flipX * sx, sy, 1);
 
-    // Attack telegraph glint right before lunging (tells player: PARRY, DASH, OR HOOK-SNAG NOW!)
     if (this.state === 'windup') {
       this.glintMat.opacity = 0.72 + Math.sin(this.glintPhase * 1.8) * 0.28;
-      const gs = 0.62 + Math.sin(this.glintPhase * 1.4) * 0.22;
+      const gs = 0.66 + Math.sin(this.glintPhase * 1.4) * 0.24;
       this.glintMesh.scale.setScalar(gs);
       this.glintMesh.rotation.z = this.glintPhase * 0.25;
-      this.glintMat.color.setHex(this.stateTimer < 0.16 ? 0xff6a45 : 0xfaf2dc);
+      this.glintMat.color.setHex(
+        this.attackVariant === 'stomp' || this.attackVariant === 'leap'
+          ? 0xffb347
+          : this.stateTimer < 0.18
+          ? 0xff6240
+          : 0xfaf2dc
+      );
     } else {
       this.glintMat.opacity = 0;
     }
 
-    // Dizzy stars orbit when staggered
     if (this.state === 'stagger') {
       this.dizzyGroup.visible = true;
       for (let i = 0; i < this.dizzyStars.length; i++) {
         const a = this.glintPhase * 0.28 + (i * Math.PI * 2) / 3;
-        this.dizzyStars[i].position.set(Math.cos(a) * 0.38, Math.sin(a * 2) * 0.05, Math.sin(a) * 0.14);
+        this.dizzyStars[i].position.set(
+          Math.cos(a) * 0.38,
+          Math.sin(a * 2) * 0.05,
+          Math.sin(a) * 0.14
+        );
         this.dizzyStars[i].rotation.z = a;
       }
     } else {
       this.dizzyGroup.visible = false;
     }
 
-    // Ground shadow
     const shadowFloor = world.findSupportingFloor(
       this.position.x,
       this.position.z,
@@ -378,8 +445,13 @@ export interface LooseBoulder {
   radius: number;
   isGrounded: boolean;
   lethalTimer: number;
+  superVolley: boolean;
+  recentlyHookedTimer: number;
+  tethered: boolean;
+  tetherHitResetTimer: number;
   hitIds: Set<number>;
   mesh: THREE.Mesh;
+  mat: THREE.MeshLambertMaterial;
   shadow: THREE.Mesh;
 }
 
@@ -388,49 +460,61 @@ export class EnemySystem {
   public readonly enemies: EnemyEntity[] = [];
   public readonly totems: SparringTotem[] = [];
   public readonly boulders: LooseBoulder[] = [];
+  public readonly projectiles: EnemyProjectile[] = [];
+  public readonly shockwaves: GroundShockwaveHazard[] = [];
+  public readonly hookAnchors: HookAnchor[];
 
   private nextId = 1;
   private readonly starGeo: THREE.BufferGeometry;
+  private readonly quillGeo: THREE.ConeGeometry;
+  private readonly waveRingGeo: THREE.RingGeometry;
   private readonly textures: Record<EnemyKind, Record<`${WearLevel}_${EnemyPose}`, THREE.CanvasTexture>>;
   private readonly sharedDisposables: Array<{ dispose: () => void }> = [];
   private readonly spawnZones: SpawnZone[] = [];
 
-  constructor(scene: THREE.Scene, world: CollisionWorld) {
+  constructor(scene: THREE.Scene, world: CollisionWorld, hookAnchors: HookAnchor[]) {
     this.scene = scene;
+    this.hookAnchors = hookAnchors;
     this.starGeo = createFourPointGlintGeometry();
-    this.sharedDisposables.push(this.starGeo);
+    this.quillGeo = new THREE.ConeGeometry(0.14, 0.72, 5);
+    this.quillGeo.rotateX(Math.PI / 2);
+    this.waveRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
+    this.waveRingGeo.rotateX(-Math.PI / 2);
+    this.sharedDisposables.push(this.starGeo, this.quillGeo, this.waveRingGeo);
 
     this.textures = {
       hound: createEnemyTextureSet('hound'),
       boar: createEnemyTextureSet('boar'),
       stalker: createEnemyTextureSet('stalker'),
+      spitter: createEnemyTextureSet('spitter'),
     };
     Object.values(this.textures).forEach((bank) =>
       Object.values(bank).forEach((t) => this.sharedDisposables.push(t))
     );
 
-    // 1. Place tactile spring-mounted Sparring Totems (one right in starting meadow!)
+    // 1. Tactile Spring-Mounted Sparring Totems
     this.createSparringTotem(-3.2, 4.6, world);
     this.createSparringTotem(-14.2, 1.8, world);
 
-    // 2. Place launchable / hook-yankable Loose Crag-Boulders around cliffs, bridges & arenas!
+    // 2. Launchable / Hook-Volleyable / Tether-Flailable Loose Crag-Boulders
     this.createLooseBoulder(3.4, 2.2, world);
     this.createLooseBoulder(-4.6, -6.2, world);
+    this.createLooseBoulder(-2.6, -7.5, world); // High Viaduct Bridge boulder for vertical drops!
     this.createLooseBoulder(2.6, -10.8, world);
     this.createLooseBoulder(-13.8, -10.5, world);
     this.createLooseBoulder(11.8, -8.5, world);
     this.createLooseBoulder(2.1, 13.2, world);
     this.createLooseBoulder(-18.5, 2.2, world);
 
-    // 3. Populate natural wilderness packs across all 3D elevation zones of Courage's island!
-    this.registerZoneAndSpawn(4.8, 5.8, ['hound', 'hound'], world); // East side of Central Meadow
-    this.registerZoneAndSpawn(-0.5, -8.8, ['hound', 'boar', 'hound'], world); // Canyon Floor under Viaduct Bridge
-    this.registerZoneAndSpawn(1.2, -18.2, ['boar', 'hound', 'hound'], world); // Northern Canyon Basin
-    this.registerZoneAndSpawn(-14.2, -11.2, ['stalker', 'hound'], world); // West Highland Plateau (Bridge West)
+    // 3. Natural wilderness combat encounters across every 3D elevation!
+    this.registerZoneAndSpawn(4.8, 5.8, ['hound', 'spitter'], world); // Central Meadow East (instant melee + deflect demo!)
+    this.registerZoneAndSpawn(-0.5, -8.8, ['hound', 'boar', 'hound'], world); // Canyon Floor under Bridge
+    this.registerZoneAndSpawn(1.2, -18.2, ['boar', 'spitter', 'hound'], world); // Northern Canyon Basin
+    this.registerZoneAndSpawn(-14.2, -11.2, ['stalker', 'spitter'], world); // West Highland Plateau
     this.registerZoneAndSpawn(0.2, -7.5, ['boar'], world); // Right on the High Viaduct Bridge!
     this.registerZoneAndSpawn(13.2, -9.2, ['stalker', 'boar'], world); // East Highland Plateau
-    this.registerZoneAndSpawn(2.2, 11.4, ['hound', 'hound'], world); // Southern Coastal Bluffs near Pier
-    this.registerZoneAndSpawn(-18.8, 4.6, ['stalker', 'hound', 'boar'], world); // High Lookout Summit!
+    this.registerZoneAndSpawn(2.2, 11.4, ['hound', 'hound', 'spitter'], world); // Southern Coastal Bluffs
+    this.registerZoneAndSpawn(-18.8, 4.6, ['stalker', 'boar', 'spitter'], world); // High Lookout Summit!
   }
 
   private registerZoneAndSpawn(
@@ -453,7 +537,7 @@ export class EnemySystem {
   ): void {
     for (let i = 0; i < kinds.length; i++) {
       const angle = (i / Math.max(1, kinds.length)) * Math.PI * 2 + 0.4;
-      const dist = kinds.length === 1 ? 0 : 1.35;
+      const dist = kinds.length === 1 ? 0 : 1.45;
       const sx = cx + Math.cos(angle) * dist;
       const sz = cz + Math.sin(angle) * dist;
 
@@ -488,7 +572,6 @@ export class EnemySystem {
     const root = new THREE.Group();
     root.position.set(x, y, z);
 
-    // Base stone ring anchored in ground
     const baseGeo = new THREE.CylinderGeometry(0.42, 0.5, 0.16, 10);
     const baseMat = new THREE.MeshLambertMaterial({ color: 0x565752, flatShading: true });
     const baseMesh = new THREE.Mesh(baseGeo, baseMat);
@@ -497,7 +580,6 @@ export class EnemySystem {
     root.add(baseMesh);
     this.sharedDisposables.push(baseGeo, baseMat);
 
-    // Spring-pivoted timber post + burlap/straw effigy sack + crossbar arms
     const pivot = new THREE.Group();
     root.add(pivot);
 
@@ -522,7 +604,6 @@ export class EnemySystem {
     sackMesh.castShadow = true;
     pivot.add(sackMesh);
 
-    // Red cloth band around dummy chest (echoing survivor's scarf!)
     const bandGeo = new THREE.CylinderGeometry(0.35, 0.36, 0.16, 8);
     const bandMat = new THREE.MeshLambertMaterial({ color: 0x8f4c3a, flatShading: true });
     const bandMesh = new THREE.Mesh(bandGeo, bandMat);
@@ -587,25 +668,120 @@ export class EnemySystem {
       radius: 0.5,
       isGrounded: true,
       lethalTimer: 0,
+      superVolley: false,
+      recentlyHookedTimer: 0,
+      tethered: false,
+      tetherHitResetTimer: 0,
       hitIds: new Set(),
       mesh,
+      mat,
       shadow,
     });
   }
 
+  private spawnQuillProjectile(
+    owner: EnemyEntity,
+    targetPos: THREE.Vector3
+  ): void {
+    const start = owner.position.clone().add(new THREE.Vector3(owner.facingX * 0.5, 0.85, owner.facingZ * 0.5));
+    const goal = targetPos.clone().add(new THREE.Vector3(0, 0.85, 0));
+    const diff = new THREE.Vector3().subVectors(goal, start);
+    const len = diff.length() || 1;
+    diff.divideScalar(len);
+    // Keep projectile readable & fair (~11.5 m/s — ideal for Baseball Deflect & Hook-Snatch!)
+    const speed = 11.4;
+
+    const mat = new THREE.MeshBasicMaterial({ color: 0xf4e8c8 });
+    const mesh = new THREE.Mesh(this.quillGeo, mat);
+    mesh.position.copy(start);
+    mesh.lookAt(start.clone().add(diff));
+    this.scene.add(mesh);
+
+    this.projectiles.push({
+      id: this.nextId++,
+      position: start,
+      velocity: diff.multiplyScalar(speed),
+      radius: 0.34,
+      life: 2.35,
+      deflected: false,
+      ownerId: owner.id,
+      mesh,
+      mat,
+      trailAccum: 0,
+    });
+    sfx.playProjectileSpit();
+  }
+
+  private spawnGroundShockwave(
+    origin: THREE.Vector3,
+    maxRadius: number,
+    expandSpeed: number,
+    color = 0xe87b4c
+  ): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.86,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.waveRingGeo, mat);
+    mesh.position.set(origin.x, origin.y + 0.06, origin.z);
+    mesh.scale.setScalar(0.45);
+    this.scene.add(mesh);
+
+    this.shockwaves.push({
+      id: this.nextId++,
+      origin: origin.clone(),
+      radius: 0.45,
+      prevRadius: 0.45,
+      maxRadius,
+      expandSpeed,
+      hitPlayer: false,
+      mesh,
+      mat,
+    });
+    sfx.playShockwaveStomp();
+  }
+
   /**
-   * Resolves a player melee cleave, charged home-run smash, or aerial plunge against
-   * all monsters, sparring totems, and launchable loose boulders!
+   * Resolves a player melee swing (combo, uppercut, dash-skewer, air-slash, heavy smash, plunge, reel-cleave)
+   * against projectiles (Baseball Deflect!), boulders (Super-Volley!), totems, and monsters!
    */
   public applyPlayerStrike(
     strike: StrikeSpec,
     cameraRig: DontStarveCameraRig,
     feel: GameFeelSystem,
     world: CollisionWorld
-  ): { hitCount: number; clashedAttack: boolean } {
+  ): StrikeResult {
     let hitCount = 0;
     let clashedAttack = false;
+    let deflectedProjectile = false;
+    let superVolleyedBoulder = false;
+    let hitAirborneEnemy = false;
+    let hitAnyEnemy = false;
     let maxHitstop = 0;
+
+    // 0. BASEBALL-DEFLECT INCOMING ENEMY PROJECTILES!
+    for (const proj of this.projectiles) {
+      if (proj.deflected) continue;
+      const dx = proj.position.x - strike.originX;
+      const dz = proj.position.z - strike.originZ;
+      const dy = Math.abs(proj.position.y - (strike.originY + 0.88));
+      const dist = Math.hypot(dx, dz);
+      // Generous deflection reach so batting quills back feels electric and reliable!
+      if (dist > strike.reach + 0.95 || dy > 1.85) continue;
+
+      if (dist > 0.1 && strike.cosHalfArc > -0.95) {
+        const dot = (dx / dist) * strike.dirX + (dz / dist) * strike.dirZ;
+        if (dot < strike.cosHalfArc - 0.25) continue;
+      }
+
+      this.deflectProjectileToward(proj, strike.dirX, strike.dirZ, cameraRig, feel);
+      deflectedProjectile = true;
+      hitCount++;
+      maxHitstop = Math.max(maxHitstop, 0.088);
+    }
 
     // 1. Check Spring-Mounted Sparring Totems
     for (const t of this.totems) {
@@ -620,7 +796,7 @@ export class EnemySystem {
         if (dot < strike.cosHalfArc) continue;
       }
 
-      const pushForce = strike.isHomeRun ? 24 : 13;
+      const pushForce = strike.isHomeRun ? 26 : 14;
       t.velX += strike.dirX * pushForce;
       t.velZ += strike.dirZ * pushForce;
       t.hitFlash = 0.09;
@@ -646,44 +822,75 @@ export class EnemySystem {
       sfx.playHitImpact(strike.isHomeRun ? 1.45 : 0.95, strike.isTempoBoost);
     }
 
-    // 2. Check Loose Crag-Boulders (Whack them into bowling cannonballs!)
+    // 2. Check Loose Crag-Boulders (Whack OR Mid-Air SUPER-VOLLEY!)
     for (const b of this.boulders) {
       const dx = b.position.x - strike.originX;
       const dz = b.position.z - strike.originZ;
       const dy = Math.abs(b.position.y - strike.originY);
       const dist = Math.hypot(dx, dz);
-      if (dist > strike.reach + b.radius || dy > 2.0) continue;
+      if (dist > strike.reach + b.radius + 0.35 || dy > 2.2) continue;
 
       if (dist > 0.05 && strike.cosHalfArc > -0.95) {
         const dot = (dx / dist) * strike.dirX + (dz / dist) * strike.dirZ;
-        if (dot < strike.cosHalfArc) continue;
+        if (dot < strike.cosHalfArc - 0.12) continue;
       }
 
-      // Aim boulder along player's strike direction!
-      const launchSpd = strike.isHomeRun ? 21.5 : strike.heavyBreakGuard ? 16.5 : 11.5;
-      b.velocity.set(strike.dirX * launchSpd, strike.isHomeRun ? 3.6 : 1.8, strike.dirZ * launchSpd);
+      const movingSpeed = Math.hypot(b.velocity.x, b.velocity.z);
+      const isSuperVolley =
+        movingSpeed > 3.2 || b.recentlyHookedTimer > 0 || !b.isGrounded || strike.isHomeRun;
+
+      const launchSpd = isSuperVolley ? 26.5 : strike.heavyBreakGuard ? 17.5 : 12.8;
+      b.velocity.set(
+        strike.dirX * launchSpd,
+        isSuperVolley ? 4.2 : 2.1,
+        strike.dirZ * launchSpd
+      );
       b.isGrounded = false;
-      b.lethalTimer = 1.15;
+      b.tethered = false;
+      b.superVolley = isSuperVolley;
+      b.recentlyHookedTimer = 0;
+      b.lethalTimer = isSuperVolley ? 1.55 : 1.15;
       b.hitIds.clear();
       hitCount++;
-      maxHitstop = Math.max(maxHitstop, strike.isHomeRun ? 0.08 : 0.045);
+      if (isSuperVolley) superVolleyedBoulder = true;
+      maxHitstop = Math.max(maxHitstop, isSuperVolley ? 0.088 : 0.048);
 
       const hitPos = b.position.clone().add(new THREE.Vector3(0, 0.5, 0));
-      feel.spawnImpactFlash(hitPos, cameraRig.heading, 1.1, 0xfaf2dc);
-      feel.spawnParticles({
-        pos: hitPos,
-        count: 8,
-        color: 0x7d7362,
-        speedMin: 2.0,
-        speedMax: 6.5,
-        dirBias: new THREE.Vector3(strike.dirX, 0.2, strike.dirZ),
-        scale: 0.85,
-      });
-      if (strike.isHomeRun) {
-        sfx.playHomeRunLaunch();
+      feel.spawnImpactFlash(
+        hitPos,
+        cameraRig.heading,
+        isSuperVolley ? 1.5 : 1.1,
+        isSuperVolley ? 0xffc688 : 0xfaf2dc
+      );
+      if (isSuperVolley) {
+        feel.spawnShockRing(
+          hitPos,
+          new THREE.Vector3(strike.dirX, 0, strike.dirZ),
+          0.3,
+          1.75,
+          0xffb67a,
+          0.22
+        );
+        feel.spawnStreak(
+          hitPos,
+          hitPos.clone().add(new THREE.Vector3(strike.dirX * 3.2, 0.4, strike.dirZ * 3.2)),
+          0xffcf96,
+          1.4,
+          0.16
+        );
+        sfx.playSuperVolley();
       } else {
         sfx.playWallSplat();
       }
+      feel.spawnParticles({
+        pos: hitPos,
+        count: isSuperVolley ? 12 : 8,
+        color: isSuperVolley ? 0xe08a52 : 0x7d7362,
+        speedMin: 2.5,
+        speedMax: isSuperVolley ? 9.0 : 6.5,
+        dirBias: new THREE.Vector3(strike.dirX, 0.2, strike.dirZ),
+        scale: 0.85,
+      });
     }
 
     // 3. Check Live Monsters
@@ -694,22 +901,25 @@ export class EnemySystem {
       const dy = Math.abs(e.position.y - strike.originY);
       const dist = Math.hypot(dx, dz);
 
-      if (dist > strike.reach + e.radius || dy > 2.35) continue;
+      if (dist > strike.reach + e.radius || dy > 2.55) continue;
 
       if (dist > 0.12 && strike.cosHalfArc > -0.95) {
         const dot = (dx / dist) * strike.dirX + (dz / dist) * strike.dirZ;
         if (dot < strike.cosHalfArc) continue;
       }
 
-      // Check COURAGE CLASH: striking right into an enemy's imminent windup (<0.18s) or active lunge!
+      hitAnyEnemy = true;
+      const wasAirborne = !e.isGrounded;
+      if (wasAirborne) hitAirborneEnemy = true;
+
+      // COURAGE CLASH: striking right into an enemy's imminent windup or active lunge!
       if (
-        (e.state === 'attack_active' || (e.state === 'windup' && e.stateTimer < 0.22)) &&
+        (e.state === 'attack_active' || (e.state === 'windup' && e.stateTimer < 0.25)) &&
         !e.isStaggered
       ) {
         clashedAttack = true;
       }
 
-      // Check Boar frontal horn-guard against light uncharged front pokes
       const hitDirX = dist > 0.05 ? dx / dist : strike.dirX;
       const hitDirZ = dist > 0.05 ? dz / dist : strike.dirZ;
       const hittingFrontOfBoar =
@@ -717,49 +927,79 @@ export class EnemySystem {
         !e.isStaggered &&
         e.state !== 'windup' &&
         !strike.heavyBreakGuard &&
+        !strike.ignoreArmor &&
         !clashedAttack &&
         hitDirX * e.facingX + hitDirZ * e.facingZ < -0.35;
 
-      const actualDamage = hittingFrontOfBoar
-        ? Math.round(strike.damage * 0.35)
-        : e.isStaggered
-        ? Math.round(strike.damage * 1.35)
-        : strike.damage;
+      // Airborne juggle & Mid-Air Pounce Snipe bonus!
+      const midAirSnipe = wasAirborne && e.state === 'attack_active';
+      if (midAirSnipe) {
+        clashedAttack = true;
+      }
+
+      let actualDamage = strike.damage;
+      if (hittingFrontOfBoar) {
+        actualDamage = Math.round(strike.damage * 0.35);
+      } else if (midAirSnipe) {
+        actualDamage = Math.round(strike.damage * 1.5);
+      } else if (e.isStaggered || wasAirborne) {
+        actualDamage = Math.round(strike.damage * 1.32);
+      }
 
       e.hp -= actualDamage;
       e.hitFlashTimer = 0.11;
-      e.hitVibrateTimer = strike.hitstop + 0.02;
-      e.squash = strike.isHomeRun ? 0.36 : 0.24;
+      e.hitVibrateTimer = strike.hitstop + 0.025;
+      e.squash = strike.isHomeRun ? 0.38 : strike.liftY > 5.0 ? -0.32 : 0.24;
 
-      const kbMult = (hittingFrontOfBoar ? 0.3 : 1.0) / e.mass;
+      const kbMult = (hittingFrontOfBoar ? 0.3 : midAirSnipe ? 1.35 : 1.0) / e.mass;
       const kbSpeed = strike.knockback * kbMult;
 
-      // Blend knockback direction between player's swing vector (70%) and radial push (30%) for crisp bowling aim!
       let kx = strike.dirX * 0.72 + hitDirX * 0.28;
       let kz = strike.dirZ * 0.72 + hitDirZ * 0.28;
       const kLen = Math.hypot(kx, kz) || 1;
       kx /= kLen;
       kz /= kLen;
 
+      // Combo Hit 2 Cross-Cut Pull-In: gently gathers scattered enemies toward the center of your strike line!
+      if (strike.pullInBias && strike.pullInBias > 0 && !hittingFrontOfBoar) {
+        const focusX = strike.originX + strike.dirX * (strike.reach * 0.65);
+        const focusZ = strike.originZ + strike.dirZ * (strike.reach * 0.65);
+        const toFocusX = focusX - e.position.x;
+        const toFocusZ = focusZ - e.position.z;
+        const fLen = Math.hypot(toFocusX, toFocusZ) || 1;
+        kx = kx * (1 - strike.pullInBias) + (toFocusX / fLen) * strike.pullInBias;
+        kz = kz * (1 - strike.pullInBias) + (toFocusZ / fLen) * strike.pullInBias;
+        const nk = Math.hypot(kx, kz) || 1;
+        kx /= nk;
+        kz /= nk;
+      }
+
       e.velocity.x = kx * kbSpeed;
       e.velocity.z = kz * kbSpeed;
-      if (strike.liftY > 0 && !hittingFrontOfBoar) {
-        e.velocity.y = strike.liftY / Math.sqrt(e.mass);
+
+      // Vertical juggle launch or air-slash pop!
+      const effectiveLift =
+        strike.isAirSlash && wasAirborne ? Math.max(strike.liftY, 5.2) : strike.liftY;
+      if (effectiveLift > 0 && !hittingFrontOfBoar) {
+        e.velocity.y = effectiveLift / Math.sqrt(e.mass);
         e.isGrounded = false;
         e.airbornePeakY = e.position.y;
       }
 
-      if (kbSpeed >= 6.0 && !hittingFrontOfBoar) {
+      if ((kbSpeed >= 5.6 || effectiveLift >= 5.0) && !hittingFrontOfBoar) {
         e.state = 'knockback';
-        e.knockbackTimer = strike.isHomeRun ? 0.58 : 0.32;
+        e.knockbackTimer = strike.isHomeRun ? 0.62 : effectiveLift >= 5.0 ? 0.45 : 0.34;
         e.alreadyBowledIds.clear();
         e.wallSplattedThisFlight = false;
+        if (clashedAttack || midAirSnipe) {
+          e.staggerTimer = Math.max(e.staggerTimer, 1.85);
+        }
       } else if (!hittingFrontOfBoar && (strike.heavyBreakGuard || clashedAttack)) {
-        e.applyStagger(1.35, 0.26);
+        e.applyStagger(1.5, 0.28);
       } else if (!hittingFrontOfBoar && e.state !== 'windup' && e.state !== 'attack_active') {
         e.state = 'stagger';
-        e.staggerTimer = 0.26;
-        e.stateTimer = 0.26;
+        e.staggerTimer = 0.28;
+        e.stateTimer = 0.28;
       }
 
       const contactPos = e.position
@@ -769,7 +1009,7 @@ export class EnemySystem {
       feel.spawnImpactFlash(
         contactPos,
         cameraRig.heading,
-        strike.isHomeRun ? 1.55 : strike.isTempoBoost ? 1.2 : 0.95,
+        strike.isHomeRun || midAirSnipe ? 1.58 : strike.isTempoBoost ? 1.22 : 0.96,
         clashedAttack ? 0xfff6d6 : hittingFrontOfBoar ? 0xc8c6be : 0xfaf0dc,
         strike.isHomeRun ? 0.095 : 0.07
       );
@@ -780,7 +1020,7 @@ export class EnemySystem {
         color: hittingFrontOfBoar ? 0x8f8c82 : 0x242220,
         speedMin: 2.2,
         speedMax: strike.isHomeRun ? 10.5 : 6.5,
-        dirBias: new THREE.Vector3(kx, 0.25, kz),
+        dirBias: new THREE.Vector3(kx, effectiveLift > 4 ? 0.65 : 0.25, kz),
         scale: strike.isHomeRun ? 1.05 : 0.8,
       });
 
@@ -793,7 +1033,16 @@ export class EnemySystem {
           0xe8dcc2,
           0.24
         );
+        feel.spawnStreak(
+          contactPos,
+          contactPos.clone().add(new THREE.Vector3(kx * 2.8, 0.5, kz * 2.8)),
+          0xffdfba,
+          1.15,
+          0.14
+        );
         sfx.playHomeRunLaunch();
+      } else if (effectiveLift >= 6.0 && !hittingFrontOfBoar) {
+        sfx.playUppercutLaunch();
       } else {
         sfx.playHitImpact(
           strike.isHomeRun ? 1.6 : strike.isTempoBoost ? 1.28 : 1.0,
@@ -802,27 +1051,32 @@ export class EnemySystem {
         );
       }
 
-      if (e.hp <= 0 && !strike.isHomeRun) {
-        // Let Home-Run kills fly across the map and explode on wall-splat/landing!
+      if (e.hp <= 0 && !strike.isHomeRun && effectiveLift < 5.5) {
         this.defeatEnemy(e, feel, world);
       }
 
       hitCount++;
-      maxHitstop = Math.max(maxHitstop, clashedAttack ? 0.09 : strike.hitstop);
+      maxHitstop = Math.max(maxHitstop, clashedAttack ? 0.092 : strike.hitstop);
     }
 
     if (hitCount > 0) {
       feel.triggerHitstop(maxHitstop);
-      const kickMag = strike.isHomeRun ? 4.8 : strike.isTempoBoost ? 2.8 : 1.9;
+      const kickMag =
+        strike.isHomeRun || superVolleyedBoulder || deflectedProjectile
+          ? 4.9
+          : strike.isTempoBoost
+          ? 2.9
+          : 1.9;
       cameraRig.kickDirectional(
         strike.dirX,
         strike.liftY > 3 ? -0.35 : 0,
         strike.dirZ,
         kickMag,
-        strike.isHomeRun ? 0.36 : 0.14
+        strike.isHomeRun || superVolleyedBoulder ? 0.36 : 0.14
       );
-      if (strike.isHomeRun || clashedAttack) {
-        cameraRig.punchZoom(-0.34);
+      if (strike.isHomeRun || clashedAttack || deflectedProjectile || superVolleyedBoulder) {
+        cameraRig.punchZoom(-0.36);
+        cameraRig.addRollImpulse((Math.random() < 0.5 ? -1 : 1) * 0.22);
       }
       if (clashedAttack) {
         sfx.playCourageParry();
@@ -830,98 +1084,243 @@ export class EnemySystem {
       }
     }
 
-    return { hitCount, clashedAttack };
+    return {
+      hitCount,
+      clashedAttack,
+      deflectedProjectile,
+      superVolleyedBoulder,
+      hitAirborneEnemy,
+      hitAnyEnemy,
+    };
+  }
+
+  public deflectProjectileToward(
+    proj: EnemyProjectile,
+    aimX: number,
+    aimZ: number,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem
+  ): void {
+    // Softly home toward nearest enemy near player's aim cone so baseball deflects feel GODLIKE!
+    let dirX = aimX;
+    let dirZ = aimZ;
+    let dirY = 0;
+    let bestDot = 0.68;
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const rx = e.position.x - proj.position.x;
+      const rz = e.position.z - proj.position.z;
+      const dist = Math.hypot(rx, rz);
+      if (dist < 0.4 || dist > 18) continue;
+      const dot = (rx / dist) * aimX + (rz / dist) * aimZ;
+      if (dot > bestDot) {
+        bestDot = dot;
+        const ry = e.position.y + e.height * 0.52 - proj.position.y;
+        const len3 = Math.hypot(rx, ry, rz) || 1;
+        dirX = rx / len3;
+        dirY = ry / len3;
+        dirZ = rz / len3;
+      }
+    }
+
+    const speed = 25.5;
+    proj.deflected = true;
+    proj.life = 1.6;
+    proj.velocity.set(dirX * speed, dirY * speed, dirZ * speed);
+    proj.mat.color.setHex(0xffb470);
+    proj.mesh.scale.setScalar(1.38);
+
+    feel.spawnImpactFlash(proj.position, cameraRig.heading, 1.45, 0xfff5d4, 0.09);
+    feel.spawnShockRing(
+      proj.position,
+      new THREE.Vector3(dirX, 0, dirZ),
+      0.2,
+      1.35,
+      0xffcb8c,
+      0.2
+    );
+    feel.spawnStreak(
+      proj.position,
+      proj.position.clone().add(new THREE.Vector3(dirX * 3.5, dirY * 3.5, dirZ * 3.5)),
+      0xffe2b0,
+      1.2,
+      0.16
+    );
+    sfx.playProjectileDeflect();
   }
 
   /**
-   * Finds the best enemy, boulder, or sparring totem hit along the Rope-Hook ray!
+   * True 3D Smart Hook Target Finder: scans Projectiles, Enemies, Boulders, Totems,
+   * Grapple Anchor Posts, and Climbable Cliff Ledges across vertical elevations!
    */
-  public findHookTargetAlongSegment(
+  public findHookTarget3D(
     ox: number,
     oy: number,
     oz: number,
-    dx: number,
-    dz: number,
-    maxDist: number
-  ):
-    | { kind: 'enemy'; enemy: EnemyEntity; dist: number; point: THREE.Vector3 }
-    | { kind: 'boulder'; boulder: LooseBoulder; dist: number; point: THREE.Vector3 }
-    | { kind: 'totem'; totem: SparringTotem; dist: number; point: THREE.Vector3 }
-    | null {
-    let bestDist = maxDist;
-    let result:
-      | { kind: 'enemy'; enemy: EnemyEntity; dist: number; point: THREE.Vector3 }
-      | { kind: 'boulder'; boulder: LooseBoulder; dist: number; point: THREE.Vector3 }
-      | { kind: 'totem'; totem: SparringTotem; dist: number; point: THREE.Vector3 }
-      | null = null;
+    aimDirX: number,
+    aimDirZ: number,
+    maxRange: number,
+    world: CollisionWorld
+  ): HookTarget3D | null {
+    let bestScore = Infinity;
+    let best: HookTarget3D | null = null;
 
-    // Generous magnetic corridor (0.85m) so rope-throws feel super snappy without pixel-hunting!
+    // Helper: smaller score = better match (favors alignment with cursor + close distance)
+    const evalCone = (
+      tx: number,
+      ty: number,
+      tz: number,
+      extraRadius: number,
+      maxDeltaY: number,
+      priorityBonus = 0
+    ): { dist: number; score: number } | null => {
+      const rx = tx - ox;
+      const rz = tz - oz;
+      const ry = ty - oy;
+      if (Math.abs(ry) > maxDeltaY) return null;
+
+      const horizAlong = rx * aimDirX + rz * aimDirZ;
+      if (horizAlong < 0.45) return null;
+      const dist3 = Math.hypot(rx, ry, rz);
+      if (dist3 > maxRange) return null;
+
+      const perp = Math.abs(rx * -aimDirZ + rz * aimDirX);
+      const coneAllowance = extraRadius + horizAlong * 0.14;
+      if (perp > coneAllowance) return null;
+
+      const score = perp * 2.4 + dist3 * 0.22 - priorityBonus;
+      return { dist: dist3, score };
+    };
+
+    // 1. Incoming Enemy Projectiles (Hook-Snatch & Whip-Back!)
+    for (const proj of this.projectiles) {
+      if (proj.deflected) continue;
+      const m = evalCone(proj.position.x, proj.position.y, proj.position.z, 0.85, 2.5, 0.7);
+      if (m && m.score < bestScore) {
+        bestScore = m.score;
+        best = {
+          kind: 'projectile',
+          projectile: proj,
+          dist: m.dist,
+          point: proj.position.clone(),
+        };
+      }
+    }
+
+    // 2. Live Enemies (works across elevations ±5.2m!)
     for (const e of this.enemies) {
       if (e.dead) continue;
-      const rx = e.position.x - ox;
-      const rz = e.position.z - oz;
-      const ry = Math.abs(e.position.y + e.height * 0.45 - oy);
-      if (ry > 2.8) continue;
-
-      const along = rx * dx + rz * dz;
-      if (along < 0.3 || along > bestDist) continue;
-      const perp = Math.abs(rx * -dz + rz * dx);
-      if (perp <= e.radius + 0.68) {
-        bestDist = along;
-        result = {
+      const ty = e.position.y + e.height * 0.52;
+      const bonus = e.state === 'windup' ? 0.9 : !e.isGrounded ? 0.6 : 0.35;
+      const m = evalCone(e.position.x, ty, e.position.z, e.radius + 0.65, 5.2, bonus);
+      if (m && m.score < bestScore) {
+        bestScore = m.score;
+        best = {
           kind: 'enemy',
           enemy: e,
-          dist: along,
-          point: e.position.clone().add(new THREE.Vector3(0, e.height * 0.52, 0)),
+          dist: m.dist,
+          point: new THREE.Vector3(e.position.x, ty, e.position.z),
         };
       }
     }
 
+    // 3. Loose Boulders
     for (const b of this.boulders) {
-      const rx = b.position.x - ox;
-      const rz = b.position.z - oz;
-      const ry = Math.abs(b.position.y + 0.45 - oy);
-      if (ry > 2.5) continue;
-
-      const along = rx * dx + rz * dz;
-      if (along < 0.3 || along > bestDist) continue;
-      const perp = Math.abs(rx * -dz + rz * dx);
-      if (perp <= b.radius + 0.55) {
-        bestDist = along;
-        result = {
+      const ty = b.position.y + 0.48;
+      const m = evalCone(b.position.x, ty, b.position.z, b.radius + 0.55, 4.5, 0.15);
+      if (m && m.score < bestScore) {
+        bestScore = m.score;
+        best = {
           kind: 'boulder',
           boulder: b,
-          dist: along,
-          point: b.position.clone().add(new THREE.Vector3(0, 0.45, 0)),
+          dist: m.dist,
+          point: new THREE.Vector3(b.position.x, ty, b.position.z),
         };
       }
     }
 
-    for (const t of this.totems) {
-      const rx = t.position.x - ox;
-      const rz = t.position.z - oz;
-      const ry = Math.abs(t.position.y + 1.0 - oy);
-      if (ry > 2.6) continue;
+    // 4. Tactical Grapple Anchor Posts (high priority when aiming toward elevated posts!)
+    for (const a of this.hookAnchors) {
+      const m = evalCone(a.position.x, a.position.y, a.position.z, a.radius + 0.72, 6.2, 0.35);
+      if (m && m.score < bestScore) {
+        bestScore = m.score;
+        best = {
+          kind: 'anchor',
+          anchor: a,
+          dist: m.dist,
+          point: a.position.clone(),
+        };
+      }
+    }
 
-      const along = rx * dx + rz * dz;
-      if (along < 0.5 || along > bestDist) continue;
-      const perp = Math.abs(rx * -dz + rz * dx);
-      if (perp <= t.radius + 0.5) {
-        bestDist = along;
-        result = {
+    // 5. Sparring Totems
+    for (const t of this.totems) {
+      const ty = t.position.y + 1.1;
+      const m = evalCone(t.position.x, ty, t.position.z, t.radius + 0.52, 3.8, 0.05);
+      if (m && m.score < bestScore) {
+        bestScore = m.score;
+        best = {
           kind: 'totem',
           totem: t,
-          dist: along,
-          point: t.position.clone().add(new THREE.Vector3(0, 1.1, 0)),
+          dist: m.dist,
+          point: new THREE.Vector3(t.position.x, ty, t.position.z),
         };
       }
     }
 
-    return result;
+    // 6. Solid Cliff Walls & Auto-Detected Climbable Upper Ledges!
+    const origin = new THREE.Vector3(ox, oy, oz);
+    // Cast two rays: horizontal (for walls/piers/low cliffs) and slightly upward (for Viaduct Bridge & high cliffs!)
+    const horizHit = world.raycastSolidWall(
+      origin,
+      new THREE.Vector3(aimDirX, 0.02, aimDirZ),
+      maxRange
+    );
+    const upHit = world.raycastSolidWall(
+      origin,
+      new THREE.Vector3(aimDirX, 0.36, aimDirZ),
+      maxRange
+    );
+    const wallHit =
+      horizHit && upHit
+        ? horizHit.dist <= upHit.dist + 0.8
+          ? horizHit
+          : upHit
+        : horizHit || upHit;
+
+    if (wallHit && (!best || wallHit.dist < best.dist - 0.6)) {
+      // Inspect whether a climbable upper terrace or bridge deck exists right above this wall face!
+      const ledge = world.findLedgeTopAbove(
+        wallHit.point.x,
+        wallHit.point.z,
+        -wallHit.normal.x,
+        -wallHit.normal.z,
+        oy - 0.2,
+        oy + 4.8,
+        1.65
+      );
+      if (ledge) {
+        return {
+          kind: 'ledge',
+          point: new THREE.Vector3(wallHit.point.x, ledge.y, wallHit.point.z),
+          landing: new THREE.Vector3(ledge.x, ledge.y, ledge.z),
+          normal: wallHit.normal.clone(),
+          dist: wallHit.dist,
+        };
+      }
+      return {
+        kind: 'wall',
+        point: wallHit.point.clone(),
+        normal: wallHit.normal.clone(),
+        dist: wallHit.dist,
+      };
+    }
+
+    return best;
   }
 
   /**
-   * Executes the physical Rope-Hook Yank on an enemy (or slingshots them toward player's steer input!).
+   * Executes Tap-Hook Yank on an enemy (or Air-Spike Slam if enemy is mid-air!).
    */
   public yankEnemyWithHook(
     enemy: EnemyEntity,
@@ -929,51 +1328,81 @@ export class EnemySystem {
     steerXZ: THREE.Vector2,
     cameraRig: DontStarveCameraRig,
     feel: GameFeelSystem
-  ): { interruptedAttack: boolean } {
+  ): { interruptedAttack: boolean; airSpiked: boolean } {
     const wasWindup = enemy.state === 'windup' || enemy.state === 'attack_active';
+    const wasAirborne = !enemy.isGrounded && enemy.position.y > playerPos.y + 0.35;
+
+    // AIR-SPIKE SLAM: Hooking an airborne/juggled enemy violently spikes them into the earth!
+    if (wasAirborne && !wasWindup) {
+      const toPlayerX = playerPos.x - enemy.position.x;
+      const toPlayerZ = playerPos.z - enemy.position.z;
+      const dist = Math.hypot(toPlayerX, toPlayerZ) || 1;
+      enemy.velocity.set((toPlayerX / dist) * 6.5, -18.5, (toPlayerZ / dist) * 6.5);
+      enemy.state = 'knockback';
+      enemy.knockbackTimer = 0.42;
+      enemy.staggerTimer = 2.0;
+      enemy.airSpiked = true;
+      enemy.hp -= 18;
+      enemy.hitFlashTimer = 0.12;
+      enemy.squash = -0.3;
+
+      feel.triggerHitstop(0.068);
+      feel.spawnStreak(
+        enemy.position.clone().add(new THREE.Vector3(0, 0.8, 0)),
+        enemy.position.clone().add(new THREE.Vector3(0, -1.6, 0)),
+        0xffd2a0,
+        1.25,
+        0.16
+      );
+      sfx.playWhipThrow();
+      cameraRig.kickDirectional(0, -1, 0, 3.2, 0.18);
+      return { interruptedAttack: false, airSpiked: true };
+    }
+
     const toPlayerX = playerPos.x - enemy.position.x;
     const toPlayerZ = playerPos.z - enemy.position.z;
     const dist = Math.hypot(toPlayerX, toPlayerZ) || 1;
     let pullX = toPlayerX / dist;
     let pullZ = toPlayerZ / dist;
 
-    // Creative Slingshot: holding WASD sideways/backward while yanking whips the enemy along that arc!
+    // Directional Whip: holding WASD sideways/backward slingshots them along that arc!
     const isSlingshot = steerXZ.lengthSq() > 0.1;
     if (isSlingshot) {
-      pullX = pullX * 0.48 + steerXZ.x * 0.72;
-      pullZ = pullZ * 0.48 + steerXZ.y * 0.72;
+      pullX = pullX * 0.44 + steerXZ.x * 0.78;
+      pullZ = pullZ * 0.44 + steerXZ.y * 0.78;
       const pLen = Math.hypot(pullX, pullZ) || 1;
       pullX /= pLen;
       pullZ /= pLen;
     }
 
-    // Calibrated ballistic hop: straight pull lands right in front of blade (~1.25m); slingshot whips hard!
     const desiredTravel = Math.max(0.75, dist - 1.25);
     const basePullSpeed = isSlingshot
-      ? Math.min(22.0, Math.max(15.5, dist * 2.5))
-      : THREE.MathUtils.clamp(desiredTravel / 0.3, 4.5, 22.0);
+      ? Math.min(23.5, Math.max(16.0, dist * 2.55))
+      : THREE.MathUtils.clamp(desiredTravel / 0.29, 5.2, 22.5);
     const yankSpeed = basePullSpeed / (isSlingshot ? Math.sqrt(enemy.mass) : 1.0);
-    enemy.velocity.set(pullX * yankSpeed, 4.25, pullZ * yankSpeed);
+    // Add slight vertical lift so hooking enemies from lower ground pulls them cleanly up ledges!
+    const yDiff = Math.max(0, playerPos.y - enemy.position.y);
+    enemy.velocity.set(pullX * yankSpeed, 4.4 + Math.min(5.2, yDiff * 2.4), pullZ * yankSpeed);
     enemy.isGrounded = false;
     enemy.airbornePeakY = enemy.position.y;
     enemy.state = 'knockback';
-    enemy.knockbackTimer = 0.42;
+    enemy.knockbackTimer = 0.44;
     enemy.alreadyBowledIds.clear();
     enemy.wallSplattedThisFlight = false;
-    enemy.staggerTimer = wasWindup ? 2.1 : 1.15;
-    enemy.squash = -0.26;
+    enemy.staggerTimer = wasWindup ? 2.25 : 1.25;
+    enemy.squash = -0.28;
     enemy.hitFlashTimer = 0.1;
-    enemy.hp -= wasWindup ? 14 : 6;
+    enemy.hp -= wasWindup ? 16 : 8;
 
     if (wasWindup) {
-      feel.triggerHitstop(0.085);
-      feel.triggerSlowMo(0.15, 0.35);
+      feel.triggerHitstop(0.088);
+      feel.triggerSlowMo(0.16, 0.34);
       feel.spawnImpactFlash(
         enemy.position.clone().add(new THREE.Vector3(0, enemy.height * 0.65, 0)),
         cameraRig.heading,
-        1.45,
+        1.5,
         0xfff4d2,
-        0.09
+        0.095
       );
       sfx.playHookLatch('interrupt');
     } else {
@@ -981,8 +1410,68 @@ export class EnemySystem {
       sfx.playHookYank();
     }
 
-    cameraRig.kickDirectional(pullX, 0.1, pullZ, 2.4, 0.12);
-    return { interruptedAttack: wasWindup };
+    cameraRig.kickDirectional(pullX, 0.1, pullZ, 2.5, 0.13);
+    return { interruptedAttack: wasWindup, airSpiked: false };
+  }
+
+  /**
+   * Centrifugal Whip-Throw when releasing Hold-RMB Tether on an enemy!
+   */
+  public whipThrowTetheredEnemy(
+    enemy: EnemyEntity,
+    throwDirX: number,
+    throwDirZ: number,
+    speedBoost: number,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem
+  ): void {
+    const baseSpeed = THREE.MathUtils.clamp(17.5 + speedBoost * 6.5, 17.5, 25.5);
+    const launchSpd = baseSpeed / Math.sqrt(enemy.mass);
+    enemy.velocity.set(throwDirX * launchSpd, 4.8, throwDirZ * launchSpd);
+    enemy.isGrounded = false;
+    enemy.airbornePeakY = enemy.position.y;
+    enemy.state = 'knockback';
+    enemy.knockbackTimer = 0.6;
+    enemy.staggerTimer = 2.0;
+    enemy.alreadyBowledIds.clear();
+    enemy.wallSplattedThisFlight = false;
+    enemy.squash = -0.32;
+    enemy.hitFlashTimer = 0.1;
+    enemy.hp -= 12;
+
+    const pt = enemy.position.clone().add(new THREE.Vector3(0, enemy.height * 0.5, 0));
+    feel.triggerHitstop(0.055);
+    feel.spawnStreak(
+      pt,
+      pt.clone().add(new THREE.Vector3(throwDirX * 3.4, 0.5, throwDirZ * 3.4)),
+      0xffd6a6,
+      1.3,
+      0.16
+    );
+    feel.spawnImpactFlash(pt, cameraRig.heading, 1.2, 0xfff0d4, 0.075);
+    sfx.playWhipThrow();
+    cameraRig.kickDirectional(throwDirX, 0, throwDirZ, 3.6, 0.22);
+    cameraRig.addRollImpulse((Math.random() < 0.5 ? -1 : 1) * 0.18);
+  }
+
+  /**
+   * Springboard Vault-Kick when player presses Space while tethered to an enemy!
+   */
+  public springboardKickEnemy(
+    enemy: EnemyEntity,
+    kickDirX: number,
+    kickDirZ: number,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem
+  ): void {
+    enemy.hp -= 14;
+    enemy.hitFlashTimer = 0.12;
+    enemy.velocity.set(-kickDirX * 7.5, 1.8, -kickDirZ * 7.5);
+    enemy.applyStagger(1.85, 0.42);
+    const pt = enemy.position.clone().add(new THREE.Vector3(0, enemy.height * 0.72, 0));
+    feel.spawnImpactFlash(pt, cameraRig.heading, 1.25, 0xfff2d6, 0.08);
+    feel.spawnShockRing(pt, new THREE.Vector3(0, 1, 0), 0.25, 1.5, 0xfaf0d8, 0.2);
+    sfx.playSpringboardKick();
   }
 
   public yankBoulderWithHook(
@@ -1005,19 +1494,92 @@ export class EnemySystem {
       pz /= len;
     }
 
-    boulder.velocity.set(px * 19.5, 3.2, pz * 19.5);
+    // Sweet volley arc right across player's batting zone!
+    const pullSpd = THREE.MathUtils.clamp(dist * 2.25, 11.5, 19.5);
+    boulder.velocity.set(px * pullSpd, 3.6, pz * pullSpd);
     boulder.isGrounded = false;
-    boulder.lethalTimer = 1.1;
+    boulder.tethered = false;
+    boulder.superVolley = false;
+    boulder.recentlyHookedTimer = 0.75; // Primed for LMB SUPER-VOLLEY!
+    boulder.lethalTimer = 1.15;
     boulder.hitIds.clear();
     sfx.playHookYank();
     feel.triggerHitstop(0.04);
     cameraRig.kickDirectional(px, 0, pz, 2.2, 0.1);
   }
 
+  public whipThrowTetheredBoulder(
+    boulder: LooseBoulder,
+    throwDirX: number,
+    throwDirZ: number,
+    speedBoost: number,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem
+  ): void {
+    const speed = THREE.MathUtils.clamp(21.0 + speedBoost * 6.0, 21.0, 28.0);
+    boulder.velocity.set(throwDirX * speed, 3.8, throwDirZ * speed);
+    boulder.isGrounded = false;
+    boulder.tethered = false;
+    boulder.superVolley = true;
+    boulder.lethalTimer = 1.5;
+    boulder.hitIds.clear();
+
+    const pt = boulder.position.clone().add(new THREE.Vector3(0, 0.45, 0));
+    feel.triggerHitstop(0.055);
+    feel.spawnStreak(
+      pt,
+      pt.clone().add(new THREE.Vector3(throwDirX * 3.5, 0.4, throwDirZ * 3.5)),
+      0xffc482,
+      1.35,
+      0.16
+    );
+    sfx.playSuperVolley();
+    cameraRig.kickDirectional(throwDirX, 0, throwDirZ, 3.8, 0.24);
+  }
+
   /**
-   * Soft-aim magnetism helper: gently nudges cursor aim within ±18 deg toward a nearby monster/boulder
-   * so 3D diorama elevation differences never cause frustrating whiffs!
+   * Triggers a radial boulder shatter shockwave when a Super-Volley boulder connects!
    */
+  private triggerSuperVolleyShockwave(
+    center: THREE.Vector3,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem,
+    world: CollisionWorld
+  ): void {
+    feel.spawnShockRing(center, new THREE.Vector3(0, 1, 0), 0.35, 3.1, 0xffbe7a, 0.28);
+    feel.spawnParticles({
+      pos: center.clone().add(new THREE.Vector3(0, 0.4, 0)),
+      count: 14,
+      color: 0xb88652,
+      speedMin: 3.0,
+      speedMax: 9.5,
+      scale: 0.9,
+    });
+    sfx.playPlungeSlam(1.1);
+    cameraRig.kickDirectional(0, -1, 0, 3.4, 0.26);
+
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const dx = e.position.x - center.x;
+      const dz = e.position.z - center.z;
+      const dy = Math.abs(e.position.y - center.y);
+      const dist = Math.hypot(dx, dz);
+      if (dist > 3.15 || dy > 2.2) continue;
+      const nx = dist > 0.05 ? dx / dist : 1;
+      const nz = dist > 0.05 ? dz / dist : 0;
+      e.hp -= 24;
+      e.hitFlashTimer = 0.12;
+      e.velocity.set(nx * 12.5, 5.2, nz * 12.5);
+      e.isGrounded = false;
+      e.state = 'knockback';
+      e.knockbackTimer = 0.45;
+      e.staggerTimer = 1.9;
+      if (e.hp <= 0) {
+        this.defeatEnemy(e, feel, world);
+      }
+    }
+  }
+
   public getSoftMagnetizedAim(
     originX: number,
     originY: number,
@@ -1026,7 +1588,7 @@ export class EnemySystem {
     rawDirZ: number,
     maxRange: number
   ): { x: number; z: number } {
-    let bestScore = 0.93; // cos(~21 deg)
+    let bestScore = 0.92;
     let outX = rawDirX;
     let outZ = rawDirZ;
 
@@ -1036,14 +1598,13 @@ export class EnemySystem {
       const dz = e.position.z - originZ;
       const dy = Math.abs(e.position.y - originY);
       const dist = Math.hypot(dx, dz);
-      if (dist < 0.25 || dist > maxRange || dy > 2.8) continue;
+      if (dist < 0.25 || dist > maxRange || dy > 3.2) continue;
 
       const nx = dx / dist;
       const nz = dz / dist;
       const dot = nx * rawDirX + nz * rawDirZ;
       if (dot > bestScore) {
         bestScore = dot;
-        // Blend 65% toward enemy center for natural, non-robotic assist
         outX = rawDirX * 0.35 + nx * 0.65;
         outZ = rawDirZ * 0.35 + nz * 0.65;
         const len = Math.hypot(outX, outZ) || 1;
@@ -1055,7 +1616,7 @@ export class EnemySystem {
     return { x: outX, z: outZ };
   }
 
-  private defeatEnemy(e: EnemyEntity, feel: GameFeelSystem, _world: CollisionWorld): void {
+  public defeatEnemy(e: EnemyEntity, feel: GameFeelSystem, _world: CollisionWorld): void {
     if (e.dead) return;
     e.dead = true;
     sfx.playEnemyDefeat();
@@ -1116,15 +1677,175 @@ export class EnemySystem {
       t.headMat.color.setHex(t.hitFlash > 0 ? 0xfaf0dc : 0xcbb793);
     }
 
-    // 2. Update Loose Crag-Boulders (Cannonball physics + Wall Ricochet + Monster Bowling!)
+    // 2. Update Ground Shockwave Rings (Jumpable!)
+    if (simDt > 0) {
+      for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+        const w = this.shockwaves[i];
+        w.prevRadius = w.radius;
+        w.radius += w.expandSpeed * simDt;
+        const t = w.radius / w.maxRadius;
+        if (t >= 1) {
+          this.scene.remove(w.mesh);
+          w.mat.dispose();
+          this.shockwaves.splice(i, 1);
+        } else {
+          w.mesh.scale.setScalar(w.radius);
+          w.mat.opacity = (1 - t * t) * 0.88;
+        }
+      }
+    }
+
+    // 3. Update Enemy & Deflected Projectiles
+    if (simDt > 0) {
+      for (let i = this.projectiles.length - 1; i >= 0; i--) {
+        const p = this.projectiles[i];
+        p.life -= simDt;
+        const prevPos = p.position.clone();
+        p.position.addScaledVector(p.velocity, simDt);
+        p.mesh.position.copy(p.position);
+        p.mesh.lookAt(p.position.clone().add(p.velocity));
+
+        p.trailAccum += simDt;
+        if (p.trailAccum >= (p.deflected ? 0.025 : 0.055)) {
+          p.trailAccum = 0;
+          feel.spawnStreak(
+            prevPos,
+            p.position,
+            p.deflected ? 0xffbf7a : 0xe6dcc8,
+            p.deflected ? 0.9 : 0.45,
+            0.12
+          );
+        }
+
+        let remove = p.life <= 0;
+
+        // Solid wall / cliff collision
+        if (!remove) {
+          const stepVec = new THREE.Vector3().subVectors(p.position, prevPos);
+          const stepLen = stepVec.length();
+          if (stepLen > 0.01) {
+            const wallHit = world.raycastSolidWall(prevPos, stepVec, stepLen + 0.25);
+            if (wallHit) {
+              remove = true;
+              feel.spawnParticles({
+                pos: wallHit.point,
+                count: 5,
+                color: p.deflected ? 0xffb470 : 0xe6dcc8,
+                speedMin: 1.8,
+                speedMax: 4.5,
+                scale: 0.65,
+              });
+            }
+          }
+        }
+
+        // Boulder & Tethered-Enemy Body-Shield Block!
+        if (!remove && !p.deflected) {
+          for (const b of this.boulders) {
+            const dist = p.position.distanceTo(
+              new THREE.Vector3(b.position.x, b.position.y + 0.48, b.position.z)
+            );
+            if (dist < b.radius + p.radius + 0.15) {
+              remove = true;
+              sfx.playHitImpact(0.8, false, true);
+              feel.spawnImpactFlash(p.position, cameraRig.heading, 0.9, 0xe6dcc8, 0.06);
+              break;
+            }
+          }
+          if (!remove) {
+            for (const e of this.enemies) {
+              if (e.dead || e.state !== 'tethered') continue;
+              const dist = Math.hypot(p.position.x - e.position.x, p.position.z - e.position.z);
+              if (dist < e.radius + p.radius + 0.2 && Math.abs(p.position.y - (e.position.y + 0.8)) < 1.2) {
+                remove = true;
+                e.hp -= 24;
+                e.hitFlashTimer = 0.12;
+                e.squash = 0.3;
+                sfx.playHitImpact(1.1, false);
+                feel.spawnImpactFlash(p.position, cameraRig.heading, 1.15, 0xfff0d0, 0.07);
+                if (e.hp <= 0) this.defeatEnemy(e, feel, world);
+                break;
+              }
+            }
+          }
+        }
+
+        // Deflected Projectile Strikes ANY Enemy!
+        if (!remove && p.deflected) {
+          for (const e of this.enemies) {
+            if (e.dead) continue;
+            const dx = e.position.x - p.position.x;
+            const dz = e.position.z - p.position.z;
+            const dy = Math.abs(e.position.y + e.height * 0.5 - p.position.y);
+            if (Math.hypot(dx, dz) < e.radius + p.radius + 0.35 && dy < 1.4) {
+              remove = true;
+              const spd = Math.hypot(p.velocity.x, p.velocity.z) || 1;
+              const nx = p.velocity.x / spd;
+              const nz = p.velocity.z / spd;
+              e.hp -= 44;
+              e.hitFlashTimer = 0.14;
+              e.squash = 0.38;
+              e.velocity.set(nx * 16.5, 4.5, nz * 16.5);
+              e.isGrounded = false;
+              e.state = 'knockback';
+              e.knockbackTimer = 0.52;
+              e.staggerTimer = 2.2;
+              e.alreadyBowledIds.clear();
+              e.wallSplattedThisFlight = false;
+
+              feel.triggerHitstop(0.072);
+              feel.spawnImpactFlash(p.position, cameraRig.heading, 1.55, 0xfff5d4, 0.09);
+              feel.spawnShockRing(
+                e.position.clone().add(new THREE.Vector3(0, 0.1, 0)),
+                new THREE.Vector3(0, 1, 0),
+                0.3,
+                2.2,
+                0xffbe7a,
+                0.24
+              );
+              sfx.playHomeRunLaunch();
+              cameraRig.kickDirectional(nx, 0, nz, 3.6, 0.24);
+              if (e.hp <= 0) this.defeatEnemy(e, feel, world);
+              break;
+            }
+          }
+        }
+
+        if (remove) {
+          this.scene.remove(p.mesh);
+          p.mat.dispose();
+          this.projectiles.splice(i, 1);
+        }
+      }
+    }
+
+    // 4. Update Loose Crag-Boulders (Cannonball, Super-Volley & Morningstar Flail!)
     if (simDt > 0) {
       for (const b of this.boulders) {
-        if (b.lethalTimer > 0) {
-          b.lethalTimer = Math.max(0, b.lethalTimer - simDt);
+        if (b.lethalTimer > 0) b.lethalTimer = Math.max(0, b.lethalTimer - simDt);
+        if (b.recentlyHookedTimer > 0) {
+          b.recentlyHookedTimer = Math.max(0, b.recentlyHookedTimer - simDt);
+        }
+        if (b.tethered) {
+          b.tetherHitResetTimer -= simDt;
+          if (b.tetherHitResetTimer <= 0) {
+            b.tetherHitResetTimer = 0.28;
+            b.hitIds.clear();
+          }
         }
 
         const hSpeed = Math.hypot(b.velocity.x, b.velocity.z);
-        if (hSpeed > 0.05 || !b.isGrounded) {
+        // Subtle warm glow on Super-Volley or Tether-Flail boulder (pure diegetic!)
+        if (b.superVolley && b.lethalTimer > 0) {
+          b.mat.color.setHex(0xb88454);
+        } else if (b.tethered || b.recentlyHookedTimer > 0) {
+          b.mat.color.setHex(0x9b8c72);
+        } else {
+          b.mat.color.setHex(0x7d7362);
+        }
+
+        if (hSpeed > 0.05 || !b.isGrounded || b.tethered) {
+          const prevB = b.position.clone();
           const candX = b.position.x + b.velocity.x * simDt;
           const candZ = b.position.z + b.velocity.z * simDt;
           const res = world.resolveHorizontalCylinderDetailed(
@@ -1138,83 +1859,105 @@ export class EnemySystem {
           b.position.x = res.x;
           b.position.z = res.z;
 
-          if (res.hitWall && hSpeed > 4.5) {
-            // Ricochet off 3D cliff walls!
+          if (b.superVolley && hSpeed > 9 && Math.random() < simDt * 35) {
+            feel.spawnStreak(
+              prevB.add(new THREE.Vector3(0, 0.45, 0)),
+              b.position.clone().add(new THREE.Vector3(0, 0.45, 0)),
+              0xffc480,
+              0.9,
+              0.12
+            );
+          }
+
+          if (res.hitWall && hSpeed > 4.5 && !b.tethered) {
             const dot = b.velocity.x * res.wallNx + b.velocity.z * res.wallNz;
             if (dot < 0) {
-              b.velocity.x = (b.velocity.x - 2 * dot * res.wallNx) * 0.68;
-              b.velocity.z = (b.velocity.z - 2 * dot * res.wallNz) * 0.68;
-              sfx.playWallSplat();
-              feel.spawnParticles({
-                pos: b.position.clone().add(new THREE.Vector3(0, 0.45, 0)),
-                count: 6,
-                color: 0x7d7362,
-                speedMin: 2,
-                speedMax: 5,
-                scale: 0.7,
-              });
+              b.velocity.x = (b.velocity.x - 2 * dot * res.wallNx) * 0.72;
+              b.velocity.z = (b.velocity.z - 2 * dot * res.wallNz) * 0.72;
+              if (b.superVolley) {
+                b.superVolley = false;
+                this.triggerSuperVolleyShockwave(b.position, cameraRig, feel, world);
+              } else {
+                sfx.playWallSplat();
+                feel.spawnParticles({
+                  pos: b.position.clone().add(new THREE.Vector3(0, 0.45, 0)),
+                  count: 6,
+                  color: 0x7d7362,
+                  speedMin: 2,
+                  speedMax: 5,
+                  scale: 0.7,
+                });
+              }
             }
           }
 
-          if (!b.isGrounded) {
+          if (!b.isGrounded && !b.tethered) {
             b.velocity.y += GRAVITY * simDt;
             b.position.y += b.velocity.y * simDt;
           }
 
-          const floor = world.findSupportingFloor(b.position.x, b.position.z, b.position.y + 0.48, 1.1);
+          const floor = world.findSupportingFloor(b.position.x, b.position.z, b.position.y + 0.52, 1.1);
           if (floor && floor.y >= MIN_SAFE_LAND_Y) {
-            if (b.position.y <= floor.y + 0.06 && b.velocity.y <= 0) {
+            if (b.position.y <= floor.y + 0.08 && b.velocity.y <= 0) {
               b.position.y = floor.y;
               b.velocity.y = 0;
               b.isGrounded = true;
             } else if (b.isGrounded && b.position.y - floor.y <= 0.85) {
               b.position.y = floor.y;
-            } else {
+            } else if (!b.tethered) {
               b.isGrounded = false;
             }
-          } else {
+          } else if (!b.tethered) {
             b.isGrounded = false;
           }
 
-          const drag = b.isGrounded ? 4.8 : 0.8;
-          const damp = Math.exp(-drag * simDt);
-          b.velocity.x *= damp;
-          b.velocity.z *= damp;
+          if (!b.tethered) {
+            const drag = b.isGrounded ? 4.4 : 0.75;
+            const damp = Math.exp(-drag * simDt);
+            b.velocity.x *= damp;
+            b.velocity.z *= damp;
+          }
 
-          // Spin rolling boulder visually!
-          b.mesh.rotation.z -= b.velocity.x * simDt * 1.8;
-          b.mesh.rotation.x += b.velocity.z * simDt * 1.8;
+          b.mesh.rotation.z -= b.velocity.x * simDt * 1.9;
+          b.mesh.rotation.x += b.velocity.z * simDt * 1.9;
 
-          // Check Monster Bowling while boulder is moving fast!
-          if (b.lethalTimer > 0 && hSpeed > 5.0) {
+          // Monster Bowling when boulder is launched OR swung as a Morningstar Tether-Flail!
+          const isLethal = (b.lethalTimer > 0 && hSpeed > 4.8) || (b.tethered && hSpeed > 5.2);
+          if (isLethal) {
             for (const e of this.enemies) {
               if (e.dead || b.hitIds.has(e.id)) continue;
               const dx = e.position.x - b.position.x;
               const dz = e.position.z - b.position.z;
               const dy = Math.abs(e.position.y - b.position.y);
               const dist = Math.hypot(dx, dz);
-              if (dist < b.radius + e.radius + 0.18 && dy < 1.6) {
+              if (dist < b.radius + e.radius + 0.24 && dy < 1.75) {
                 b.hitIds.add(e.id);
-                const dirX = b.velocity.x / hSpeed;
-                const dirZ = b.velocity.z / hSpeed;
-                e.hp -= 38;
-                e.hitFlashTimer = 0.12;
-                e.squash = 0.34;
-                e.velocity.set(dirX * 15.5, 4.8, dirZ * 15.5);
+                const dirX = b.velocity.x / (hSpeed || 1);
+                const dirZ = b.velocity.z / (hSpeed || 1);
+                e.hp -= b.superVolley ? 52 : 36;
+                e.hitFlashTimer = 0.14;
+                e.squash = 0.36;
+                const launch = b.superVolley ? 19.5 : 15.5;
+                e.velocity.set(dirX * launch, b.superVolley ? 6.0 : 4.8, dirZ * launch);
                 e.isGrounded = false;
                 e.state = 'knockback';
-                e.knockbackTimer = 0.48;
-                e.staggerTimer = 1.8;
+                e.knockbackTimer = 0.54;
+                e.staggerTimer = 2.0;
 
-                sfx.playBowlingClash();
-                feel.triggerHitstop(0.06);
-                feel.spawnImpactFlash(
-                  e.position.clone().add(new THREE.Vector3(0, 0.8, 0)),
-                  cameraRig.heading,
-                  1.35,
-                  0xfff0d4
-                );
-                cameraRig.kickDirectional(dirX, 0, dirZ, 3.2, 0.2);
+                if (b.superVolley) {
+                  b.superVolley = false;
+                  this.triggerSuperVolleyShockwave(e.position, cameraRig, feel, world);
+                } else {
+                  sfx.playBowlingClash();
+                  feel.triggerHitstop(0.06);
+                  feel.spawnImpactFlash(
+                    e.position.clone().add(new THREE.Vector3(0, 0.8, 0)),
+                    cameraRig.heading,
+                    1.35,
+                    0xfff0d4
+                  );
+                  cameraRig.kickDirectional(dirX, 0, dirZ, 3.2, 0.2);
+                }
 
                 if (e.hp <= 0) {
                   this.defeatEnemy(e, feel, world);
@@ -1223,7 +1966,6 @@ export class EnemySystem {
             }
           }
 
-          // Respawn boulder smoothly at home spot if launched into the ocean!
           if (b.position.y <= WATER_SURFACE_Y) {
             sfx.playWaterSplash();
             feel.spawnShockRing(
@@ -1237,6 +1979,8 @@ export class EnemySystem {
             b.position.copy(b.homePos);
             b.velocity.set(0, 0, 0);
             b.isGrounded = true;
+            b.tethered = false;
+            b.superVolley = false;
             b.lethalTimer = 0;
           }
         }
@@ -1248,7 +1992,7 @@ export class EnemySystem {
       }
     }
 
-    // 3. Count how many enemies are currently winding up / attacking so packs coordinate organically
+    // 5. Count active attackers for organic pack pacing
     let activeAttackers = 0;
     for (const e of this.enemies) {
       if (!e.dead && (e.state === 'windup' || e.state === 'attack_active')) {
@@ -1256,7 +2000,7 @@ export class EnemySystem {
       }
     }
 
-    // 4. Update Live Monsters
+    // 6. Step Live Monsters
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
       if (e.dead) {
@@ -1284,19 +2028,19 @@ export class EnemySystem {
       }
     }
 
-    // 5. Gentle enemy separation so packs never overlap into a single flat sprite
+    // 7. Gentle enemy separation
     if (simDt > 0) {
       for (let i = 0; i < this.enemies.length; i++) {
         const a = this.enemies[i];
-        if (a.state === 'knockback') continue;
+        if (a.state === 'knockback' || a.state === 'tethered') continue;
         for (let j = i + 1; j < this.enemies.length; j++) {
           const b = this.enemies[j];
-          if (b.state === 'knockback') continue;
+          if (b.state === 'knockback' || b.state === 'tethered') continue;
           const dx = b.position.x - a.position.x;
           const dz = b.position.z - a.position.z;
           const dy = Math.abs(b.position.y - a.position.y);
           if (dy > 1.5) continue;
-          const minDist = a.radius + b.radius + 0.14;
+          const minDist = a.radius + b.radius + 0.16;
           const dist = Math.hypot(dx, dz);
           if (dist > 1e-4 && dist < minDist) {
             const push = (minDist - dist) * 0.5;
@@ -1310,7 +2054,7 @@ export class EnemySystem {
         }
       }
 
-      // 6. Respawn cleared zones gently when player moves away so combat playground stays alive forever
+      // 8. Respawn cleared zones gently when player moves away
       for (const z of this.spawnZones) {
         const hasNearbyAlive = this.enemies.some(
           (e) => Math.hypot(e.position.x - z.x, e.position.z - z.z) < 11.5
@@ -1319,7 +2063,7 @@ export class EnemySystem {
           const playerDist = Math.hypot(playerPos.x - z.x, playerPos.z - z.z);
           if (playerDist > 12.5) {
             z.respawnTimer += simDt;
-            if (z.respawnTimer >= 11.0) {
+            if (z.respawnTimer >= 10.5) {
               z.respawnTimer = 0;
               this.spawnPackAt(z.x, z.z, z.kinds, world, true, feel);
             }
@@ -1346,7 +2090,7 @@ export class EnemySystem {
     e.attackCooldown = Math.max(0, e.attackCooldown - dt);
     e.strafeSwitchTimer -= dt;
     if (e.strafeSwitchTimer <= 0) {
-      e.strafeSwitchTimer = 1.6 + Math.random() * 1.8;
+      e.strafeSwitchTimer = 1.5 + Math.random() * 1.7;
       e.strafeSign = -e.strafeSign;
     }
 
@@ -1360,13 +2104,37 @@ export class EnemySystem {
     // =====================================================================
     // STATE MACHINE
     // =====================================================================
-    if (e.state === 'knockback') {
+    if (e.tetherBashCooldown > 0) {
+      e.tetherBashCooldown = Math.max(0, e.tetherBashCooldown - dt);
+    }
+
+    if (e.state === 'tethered') {
+      // Velocity driven live by CharacterEntity's rope orbit / lasso / rodeo physics!
+      const hSpd = Math.hypot(e.velocity.x, e.velocity.z);
+      if (e.tetherBashCooldown <= 0) {
+        e.alreadyBowledIds.clear();
+        e.wallSplattedThisFlight = false;
+      }
+      if (hSpd > 5.5) {
+        this.checkMonsterBowling(e, hSpd, cameraRig, feel, world);
+        if (e.isGrounded && Math.random() < dt * 26) {
+          feel.spawnParticles({
+            pos: e.position.clone().add(new THREE.Vector3(0, 0.1, 0)),
+            count: 1,
+            color: 0x8c7d65,
+            speedMin: 0.8,
+            speedMax: 2.2,
+            scale: 0.65,
+            life: 0.26,
+          });
+        }
+      }
+    } else if (e.state === 'knockback') {
       e.knockbackTimer -= dt;
-      const damp = Math.exp(-(e.isGrounded ? 6.2 : 1.1) * dt);
+      const damp = Math.exp(-(e.isGrounded ? 6.0 : 1.05) * dt);
       e.velocity.x *= damp;
       e.velocity.z *= damp;
 
-      // Leave dusty skid puffs when sliding fast across ground!
       const hSpd = Math.hypot(e.velocity.x, e.velocity.z);
       if (e.isGrounded && hSpd > 6.5 && Math.random() < dt * 24) {
         feel.spawnParticles({
@@ -1382,57 +2150,8 @@ export class EnemySystem {
         });
       }
 
-      // Check MONSTER-ON-MONSTER BOWLING COLLISIONS!
-      if (hSpd > 5.8) {
-        for (const other of this.enemies) {
-          if (other === e || other.dead || e.alreadyBowledIds.has(other.id)) continue;
-          const bx = other.position.x - e.position.x;
-          const bz = other.position.z - e.position.z;
-          const by = Math.abs(other.position.y - e.position.y);
-          const bDist = Math.hypot(bx, bz);
-
-          if (bDist < e.radius + other.radius + 0.16 && by < 1.55) {
-            e.alreadyBowledIds.add(other.id);
-            const nx = bDist > 0.01 ? bx / bDist : e.velocity.x / hSpd;
-            const nz = bDist > 0.01 ? bz / bDist : e.velocity.z / hSpd;
-
-            const transferSpd = Math.max(9.5, hSpd * 0.82) / Math.sqrt(other.mass);
-            other.velocity.set(nx * transferSpd, 3.8, nz * transferSpd);
-            other.isGrounded = false;
-            other.airbornePeakY = other.position.y;
-            other.state = 'knockback';
-            other.knockbackTimer = 0.38;
-            other.staggerTimer = 1.45;
-            other.hp -= 22;
-            other.hitFlashTimer = 0.11;
-            other.squash = 0.3;
-
-            e.hp -= 10;
-            e.velocity.x *= 0.48;
-            e.velocity.z *= 0.48;
-
-            const mid = e.position
-              .clone()
-              .lerp(other.position, 0.5)
-              .add(new THREE.Vector3(0, 0.85, 0));
-            feel.triggerHitstop(0.055);
-            feel.spawnImpactFlash(mid, cameraRig.heading, 1.25, 0xfff0d0);
-            feel.spawnParticles({
-              pos: mid,
-              count: 8,
-              color: 0x242220,
-              speedMin: 2.0,
-              speedMax: 6.5,
-              scale: 0.85,
-            });
-            sfx.playBowlingClash();
-            cameraRig.kickDirectional(nx, 0, nz, 2.6, 0.16);
-
-            if (other.hp <= 0) {
-              this.defeatEnemy(other, feel, world);
-            }
-          }
-        }
+      if (hSpd > 5.6) {
+        this.checkMonsterBowling(e, hSpd, cameraRig, feel, world);
       }
 
       if (e.knockbackTimer <= 0 && e.isGrounded) {
@@ -1457,13 +2176,29 @@ export class EnemySystem {
       }
     } else if (e.state === 'windup') {
       e.stateTimer -= dt;
-      // Track player slightly during early windup, then lock aim so sidesteps feel fair & rewarding!
       if (e.stateTimer > 0.18) {
         e.facingX = THREE.MathUtils.lerp(e.facingX, dirToPlayerX, 1 - Math.exp(-9 * dt));
         e.facingZ = THREE.MathUtils.lerp(e.facingZ, dirToPlayerZ, 1 - Math.exp(-9 * dt));
         const fLen = Math.hypot(e.facingX, e.facingZ) || 1;
         e.facingX /= fLen;
         e.facingZ /= fLen;
+      } else if (!e.windupTelegraphEmitted) {
+        // Crisp diegetic ground lock-in cue right before attack executes!
+        e.windupTelegraphEmitted = true;
+        if (e.kind === 'boar' && e.attackVariant === 'primary') {
+          const from = e.position.clone().add(new THREE.Vector3(0, 0.14, 0));
+          const to = from.clone().add(new THREE.Vector3(e.facingX * 4.4, 0, e.facingZ * 4.4));
+          feel.spawnStreak(from, to, 0xe8d9be, 0.75, 0.22);
+        } else if (e.attackVariant === 'stomp' || e.attackVariant === 'leap') {
+          feel.spawnShockRing(
+            e.position.clone().add(new THREE.Vector3(0, 0.04, 0)),
+            new THREE.Vector3(0, 1, 0),
+            1.65,
+            0.35,
+            0xffa868,
+            0.22
+          );
+        }
       }
       e.velocity.x *= Math.exp(-14 * dt);
       e.velocity.z *= Math.exp(-14 * dt);
@@ -1471,25 +2206,49 @@ export class EnemySystem {
       if (e.stateTimer <= 0) {
         e.state = 'attack_active';
         e.attackHitPlayerThisSwing = false;
+        e.alreadyBowledIds.clear();
+
         if (e.kind === 'hound') {
-          e.stateTimer = 0.28;
-          e.velocity.set(e.facingX * 14.5, 4.6, e.facingZ * 14.5);
+          e.stateTimer = 0.3;
+          e.velocity.set(e.facingX * 14.8, 4.8, e.facingZ * 14.8);
           e.isGrounded = false;
           e.airbornePeakY = e.position.y;
         } else if (e.kind === 'boar') {
-          e.stateTimer = 0.62; // Long furious bull-rush — ripe for Matador Wall-Bonk!
-          e.velocity.set(e.facingX * 13.8, 0, e.facingZ * 13.8);
+          if (e.attackVariant === 'stomp') {
+            e.stateTimer = 0.24;
+            e.velocity.set(0, 0, 0);
+            e.squash = 0.4;
+            this.spawnGroundShockwave(e.position, 4.4, 7.6, 0xe87b4c);
+            cameraRig.kickDirectional(0, -1, 0, 2.2, 0.14);
+          } else {
+            e.stateTimer = 0.66;
+            e.velocity.set(e.facingX * 14.2, 0, e.facingZ * 14.2);
+          }
+        } else if (e.kind === 'spitter') {
+          e.stateTimer = 0.18;
+          e.velocity.set(-e.facingX * 3.8, 1.8, -e.facingZ * 3.8);
+          e.isGrounded = false;
+          this.spawnQuillProjectile(e, playerPos);
         } else {
-          e.stateTimer = 0.22; // Heavy overhead beak slam!
-          e.velocity.set(e.facingX * 7.8, 0, e.facingZ * 7.8);
+          // Stalker: beak cleave OR leaping ground shockwave!
+          if (e.attackVariant === 'leap') {
+            e.stateTimer = 0.42;
+            e.velocity.set(e.facingX * 10.5, 7.2, e.facingZ * 10.5);
+            e.isGrounded = false;
+            e.airbornePeakY = e.position.y;
+          } else {
+            e.stateTimer = 0.24;
+            e.velocity.set(e.facingX * 8.2, 0, e.facingZ * 8.2);
+          }
         }
       }
     } else if (e.state === 'attack_active') {
       e.stateTimer -= dt;
-      if (e.kind === 'boar') {
-        // Maintain fierce forward charge speed + kick up dust trail!
-        e.velocity.x = e.facingX * 13.8;
-        e.velocity.z = e.facingZ * 13.8;
+      if (e.kind === 'boar' && e.attackVariant === 'primary') {
+        e.velocity.x = e.facingX * 14.2;
+        e.velocity.z = e.facingZ * 14.2;
+        // FRIENDLY-FIRE BOAR BULL-RUSH: plows through other monsters!
+        this.checkMonsterBowling(e, 14.2, cameraRig, feel, world);
         if (Math.random() < dt * 28) {
           feel.spawnParticles({
             pos: e.position.clone().add(new THREE.Vector3(0, 0.1, 0)),
@@ -1501,37 +2260,47 @@ export class EnemySystem {
             life: 0.3,
           });
         }
-      } else {
-        e.velocity.x *= Math.exp(-4.5 * dt);
-        e.velocity.z *= Math.exp(-4.5 * dt);
+      } else if (e.kind !== 'spitter') {
+        e.velocity.x *= Math.exp(-4.2 * dt);
+        e.velocity.z *= Math.exp(-4.2 * dt);
       }
 
-      // Emit active hitbox for player collision / Courage Counter check!
-      const reachOffset = e.kind === 'stalker' ? 0.95 : 0.42;
-      activeAttacks.push({
-        enemy: e,
-        x: e.position.x + e.facingX * reachOffset,
-        y: e.position.y,
-        z: e.position.z + e.facingZ * reachOffset,
-        radius: e.kind === 'stalker' ? 0.95 : e.kind === 'boar' ? 0.78 : 0.65,
-        dirX: e.facingX,
-        dirZ: e.facingZ,
-        damage: e.kind === 'stalker' ? 25 : e.kind === 'boar' ? 20 : 14,
-        canClash: true,
-      });
+      if (e.kind !== 'spitter' && !(e.kind === 'boar' && e.attackVariant === 'stomp')) {
+        const reachOffset = e.kind === 'stalker' ? 0.95 : 0.44;
+        activeAttacks.push({
+          enemy: e,
+          x: e.position.x + e.facingX * reachOffset,
+          y: e.position.y,
+          z: e.position.z + e.facingZ * reachOffset,
+          radius: e.kind === 'stalker' ? 0.95 : e.kind === 'boar' ? 0.8 : 0.65,
+          dirX: e.facingX,
+          dirZ: e.facingZ,
+          damage: e.kind === 'stalker' ? 25 : e.kind === 'boar' ? 20 : 14,
+          canClash: true,
+        });
+      }
 
       if (e.stateTimer <= 0) {
         if (e.kind === 'stalker' && e.isGrounded) {
-          // Stalker beak hits the dirt with a crisp ground ring!
           const beakPt = e.position
             .clone()
             .add(new THREE.Vector3(e.facingX * 1.05, 0.05, e.facingZ * 1.05));
-          feel.spawnShockRing(beakPt, new THREE.Vector3(0, 1, 0), 0.2, 1.35, 0xd8ceb8, 0.2);
-          sfx.playLand(7.0);
+          if (e.attackVariant === 'leap') {
+            this.spawnGroundShockwave(e.position, 4.1, 7.2, 0xe8d0a4);
+          } else {
+            feel.spawnShockRing(beakPt, new THREE.Vector3(0, 1, 0), 0.2, 1.35, 0xd8ceb8, 0.2);
+            sfx.playLand(7.0);
+          }
+        }
+        // Hound agile feint-backhop if it whiffed! (Invites Hook-Yank!)
+        if (e.kind === 'hound' && !e.attackHitPlayerThisSwing && e.isGrounded) {
+          e.velocity.set(-dirToPlayerX * 6.8, 3.4, -dirToPlayerZ * 6.8);
+          e.isGrounded = false;
         }
         e.state = 'recover';
-        e.stateTimer = e.kind === 'boar' ? 0.52 : 0.44;
-        e.attackCooldown = e.kind === 'hound' ? 1.15 : 1.55;
+        e.stateTimer = e.kind === 'boar' ? 0.54 : e.kind === 'spitter' ? 0.6 : 0.42;
+        e.attackCooldown =
+          e.kind === 'hound' ? 1.05 : e.kind === 'spitter' ? 1.85 : 1.45;
       }
     } else if (e.state === 'recover') {
       e.stateTimer -= dt;
@@ -1542,25 +2311,40 @@ export class EnemySystem {
       }
     } else {
       // IDLE / STALK BEHAVIOR
-      const aggroRange = 13.5;
-      if (distToPlayer < aggroRange && Math.abs(toPlayerY) < 4.5) {
+      const aggroRange = e.kind === 'spitter' ? 16.5 : 14.0;
+      if (distToPlayer < aggroRange && Math.abs(toPlayerY) < 5.5) {
         e.state = 'stalk';
         e.facingX = dirToPlayerX;
         e.facingZ = dirToPlayerZ;
 
-        const preferredRange = e.kind === 'boar' ? 4.2 : e.kind === 'hound' ? 2.8 : 2.5;
-        const triggerRange = e.kind === 'boar' ? 6.2 : e.kind === 'hound' ? 3.8 : 3.2;
+        const preferredRange =
+          e.kind === 'spitter'
+            ? 7.2
+            : e.kind === 'boar'
+            ? 4.2
+            : e.kind === 'hound'
+            ? 2.8
+            : 2.6;
+        const triggerRange =
+          e.kind === 'spitter'
+            ? 12.2
+            : e.kind === 'boar'
+            ? 6.4
+            : e.kind === 'hound'
+            ? 3.9
+            : 4.0;
 
-        // Circle-strafe dynamically instead of boring straight-line conga lines!
         const perpX = -dirToPlayerZ * e.strafeSign;
         const perpZ = dirToPlayerX * e.strafeSign;
         const radialWeight =
-          distToPlayer > preferredRange + 0.6
+          distToPlayer > preferredRange + 0.7
             ? 1.0
-            : distToPlayer < preferredRange - 0.7
-            ? -0.45
-            : 0.18;
-        const strafeWeight = e.kind === 'hound' ? 0.78 : 0.42;
+            : distToPlayer < preferredRange - 0.9
+            ? e.kind === 'spitter'
+              ? -0.95
+              : -0.45
+            : 0.15;
+        const strafeWeight = e.kind === 'hound' ? 0.85 : e.kind === 'spitter' ? 0.65 : 0.42;
 
         let moveX = dirToPlayerX * radialWeight + perpX * strafeWeight;
         let moveZ = dirToPlayerZ * radialWeight + perpZ * strafeWeight;
@@ -1568,20 +2352,40 @@ export class EnemySystem {
         moveX /= mLen;
         moveZ /= mLen;
 
-        const moveSpd = e.kind === 'hound' ? 5.2 : e.kind === 'boar' ? 4.1 : 3.8;
+        const moveSpd =
+          e.kind === 'hound' ? 5.4 : e.kind === 'spitter' ? 4.3 : e.kind === 'boar' ? 4.2 : 3.9;
         const alpha = 1 - Math.exp(-10 * dt);
         e.velocity.x = THREE.MathUtils.lerp(e.velocity.x, moveX * moveSpd, alpha);
         e.velocity.z = THREE.MathUtils.lerp(e.velocity.z, moveZ * moveSpd, alpha);
 
-        // Initiate telegraphed attack!
+        const maxVerticalTrigger = e.kind === 'spitter' ? 4.5 : 1.75;
         if (
           distToPlayer <= triggerRange &&
-          Math.abs(toPlayerY) < 1.6 &&
+          Math.abs(toPlayerY) < maxVerticalTrigger &&
           e.attackCooldown <= 0 &&
           activeAttackers < 2
         ) {
           e.state = 'windup';
-          e.stateTimer = e.kind === 'hound' ? 0.38 : e.kind === 'boar' ? 0.54 : 0.52;
+          e.attackVariant = 'primary';
+          e.windupTelegraphEmitted = false;
+
+          if (e.kind === 'boar' && distToPlayer < 3.4 && (e.hp < e.maxHp * 0.65 || Math.random() < 0.32)) {
+            e.attackVariant = 'stomp';
+            e.stateTimer = 0.56;
+          } else if (e.kind === 'stalker' && distToPlayer > 2.4 && Math.random() < 0.42) {
+            e.attackVariant = 'leap';
+            e.stateTimer = 0.54;
+          } else {
+            e.stateTimer =
+              e.kind === 'hound'
+                ? 0.36
+                : e.kind === 'spitter'
+                ? 0.52
+                : e.kind === 'boar'
+                ? 0.52
+                : 0.5;
+          }
+
           e.facingX = dirToPlayerX;
           e.facingZ = dirToPlayerZ;
           sfx.playEnemyTelegraph(e.kind);
@@ -1600,7 +2404,7 @@ export class EnemySystem {
     const dx = e.velocity.x * dt;
     const dz = e.velocity.z * dt;
     const horizSpeed = Math.hypot(e.velocity.x, e.velocity.z);
-    const allowCliffLaunch = e.state === 'knockback' || !e.isGrounded;
+    const allowCliffLaunch = e.state === 'knockback' || e.state === 'tethered' || !e.isGrounded;
 
     if (Math.hypot(dx, dz) > 1e-5) {
       const candX = e.position.x + dx;
@@ -1615,18 +2419,26 @@ export class EnemySystem {
         e.height
       );
 
-      // Check WALL-SPLAT (flying knockback into 3D cliff/boulder/pier) OR BOAR MATADOR BONK!
       if (res.hitWall) {
         const intoWallDot = -(e.velocity.x * res.wallNx + e.velocity.z * res.wallNz);
-        if (e.state === 'knockback' && !e.wallSplattedThisFlight && intoWallDot > 5.8) {
+        if (
+          (e.state === 'knockback' || e.state === 'tethered') &&
+          !e.wallSplattedThisFlight &&
+          intoWallDot > 5.6
+        ) {
           e.wallSplattedThisFlight = true;
-          e.hp -= 26;
+          if (e.state === 'tethered') {
+            e.tetherBashCooldown = 0.34;
+          }
+          e.hp -= 28;
           e.hitFlashTimer = 0.14;
-          e.squash = 0.42;
-          e.velocity.x = res.wallNx * 3.2;
-          e.velocity.z = res.wallNz * 3.2;
-          e.velocity.y = Math.max(e.velocity.y, 2.6);
-          e.applyStagger(2.3, 0.42);
+          e.squash = 0.44;
+          e.velocity.x = res.wallNx * 3.8;
+          e.velocity.z = res.wallNz * 3.8;
+          e.velocity.y = Math.max(e.velocity.y, 2.8);
+          if (e.state !== 'tethered') {
+            e.applyStagger(2.35, 0.42);
+          }
 
           const wallPoint = new THREE.Vector3(
             res.x - res.wallNx * e.radius * 0.85,
@@ -1636,8 +2448,8 @@ export class EnemySystem {
           const wallNormal = new THREE.Vector3(res.wallNx, 0, res.wallNz);
 
           feel.triggerHitstop(0.068);
-          feel.spawnShockRing(wallPoint, wallNormal, 0.25, 1.85, 0xe8dfc8, 0.24);
-          feel.spawnImpactFlash(wallPoint, cameraRig.heading, 1.35, 0xfff2da);
+          feel.spawnShockRing(wallPoint, wallNormal, 0.25, 1.9, 0xe8dfc8, 0.24);
+          feel.spawnImpactFlash(wallPoint, cameraRig.heading, 1.38, 0xfff2da);
           feel.spawnParticles({
             pos: wallPoint,
             count: 11,
@@ -1648,53 +2460,51 @@ export class EnemySystem {
             scale: 0.9,
           });
           sfx.playWallSplat();
-          cameraRig.kickDirectional(-res.wallNx, 0, -res.wallNz, 3.6, 0.26);
+          cameraRig.kickDirectional(-res.wallNx, 0, -res.wallNz, 3.8, 0.26);
 
           if (e.hp <= 0) {
             this.defeatEnemy(e, feel, world);
             return activeAttackers;
           }
-        } else if (e.kind === 'boar' && e.state === 'attack_active' && intoWallDot > 6.5) {
-          // MATADOR SELF-BONK! Boar charged headfirst into a cliff wall, boulder, or bridge pier!
-          e.velocity.set(res.wallNx * 4.2, 3.2, res.wallNz * 4.2);
+        } else if (e.kind === 'boar' && e.state === 'attack_active' && intoWallDot > 6.2) {
+          // MATADOR SELF-BONK!
+          e.velocity.set(res.wallNx * 4.5, 3.5, res.wallNz * 4.5);
           e.isGrounded = false;
-          e.hp -= 18;
-          e.hitFlashTimer = 0.12;
-          e.applyStagger(2.6, 0.38);
+          e.hp -= 22;
+          e.hitFlashTimer = 0.14;
+          e.applyStagger(2.8, 0.4);
 
           const bonkPt = new THREE.Vector3(
             res.x - res.wallNx * e.radius,
             e.position.y + 0.75,
             res.z - res.wallNz * e.radius
           );
-          feel.triggerHitstop(0.06);
+          feel.triggerHitstop(0.065);
           feel.spawnShockRing(
             bonkPt,
             new THREE.Vector3(res.wallNx, 0, res.wallNz),
             0.25,
-            1.65,
+            1.75,
             0xe8dfc8,
             0.24
           );
           feel.spawnParticles({
             pos: bonkPt,
-            count: 9,
+            count: 10,
             color: 0x696760,
             speedMin: 2.0,
-            speedMax: 6.0,
+            speedMax: 6.2,
             scale: 0.85,
           });
           sfx.playWallSplat();
-          cameraRig.kickDirectional(-res.wallNx, 0, -res.wallNz, 3.1, 0.22);
+          cameraRig.kickDirectional(-res.wallNx, 0, -res.wallNz, 3.3, 0.22);
         }
       }
 
       if (allowCliffLaunch) {
-        // Launched enemies CAN fly right off cliffs, stairs, and coastal bluffs!
         e.position.x = res.x;
         e.position.z = res.z;
       } else {
-        // Normal walking AI respects cliffs & ocean edges
         const nextFloor = world.findSupportingFloor(res.x, res.z, e.position.y + 0.55, e.height);
         if (
           nextFloor &&
@@ -1704,7 +2514,6 @@ export class EnemySystem {
           e.position.x = res.x;
           e.position.z = res.z;
         } else if (horizSpeed > 0.2) {
-          // Reverse strafe at cliff edge
           e.strafeSign = -e.strafeSign;
           e.velocity.x *= -0.25;
           e.velocity.z *= -0.25;
@@ -1713,7 +2522,7 @@ export class EnemySystem {
     }
 
     // =====================================================================
-    // VERTICAL GRAVITY, HIGH-CLIFF FALL CRATERING & OCEAN SPLASHES
+    // VERTICAL GRAVITY, AIR-SPIKE CRATERS, HIGH-CLIFF FALLS & OCEAN RING-OUTS
     // =====================================================================
     if (!e.isGrounded) {
       e.velocity.y += GRAVITY * dt;
@@ -1746,30 +2555,35 @@ export class EnemySystem {
         e.velocity.y = 0;
         e.isGrounded = true;
 
-        // Knocking a monster off a high cliff/bridge deals visceral fall-slam damage!
-        if (fallHeight > 2.35) {
-          const fallDmg = Math.round((fallHeight - 1.5) * 12);
+        // Stalker Leap-Slam lands with a jumpable shockwave!
+        if (e.kind === 'stalker' && e.state === 'attack_active' && e.attackVariant === 'leap') {
+          this.spawnGroundShockwave(e.position, 4.1, 7.2, 0xe8d0a4);
+          cameraRig.kickDirectional(0, -1, 0, 2.4, 0.16);
+        } else if (e.airSpiked || fallHeight > 2.25) {
+          const isSpike = e.airSpiked;
+          e.airSpiked = false;
+          const fallDmg = isSpike ? 22 : Math.round((fallHeight - 1.4) * 13);
           e.hp -= fallDmg;
-          e.hitFlashTimer = 0.12;
-          e.applyStagger(1.8, 0.36);
-          sfx.playLand(11);
+          e.hitFlashTimer = 0.13;
+          e.applyStagger(2.1, 0.42);
+          sfx.playPlungeSlam(isSpike ? 1.05 : 0.85);
           feel.spawnShockRing(
             e.position.clone(),
             new THREE.Vector3(0, 1, 0),
             0.25,
-            1.7,
-            0xd8ccb4,
-            0.24
+            isSpike ? 2.4 : 1.75,
+            isSpike ? 0xffcb90 : 0xd8ccb4,
+            0.26
           );
           feel.spawnParticles({
             pos: e.position.clone().add(new THREE.Vector3(0, 0.15, 0)),
-            count: 8,
+            count: isSpike ? 12 : 8,
             color: 0x7c725e,
-            speedMin: 1.8,
-            speedMax: 5.2,
+            speedMin: 2.0,
+            speedMax: 5.8,
             scale: 0.85,
           });
-          cameraRig.kickDirectional(0, -1, 0, 2.2, 0.12);
+          cameraRig.kickDirectional(0, -1, 0, isSpike ? 3.0 : 2.2, 0.16);
         } else {
           e.squash = 0.16;
         }
@@ -1784,12 +2598,12 @@ export class EnemySystem {
       e.isGrounded = false;
     }
 
-    // Ring-out into the surrounding dark ocean!
+    // Ring-out into surrounding dark ocean!
     if (e.position.y <= WATER_SURFACE_Y) {
       sfx.playWaterSplash();
       const splashPos = new THREE.Vector3(e.position.x, WATER_SURFACE_Y + 0.04, e.position.z);
-      feel.spawnShockRing(splashPos, new THREE.Vector3(0, 1, 0), 0.3, 2.4, 0xe4ecee, 0.38);
-      feel.spawnShockRing(splashPos, new THREE.Vector3(0, 1, 0), 0.15, 1.35, 0xffffff, 0.26);
+      feel.spawnShockRing(splashPos, new THREE.Vector3(0, 1, 0), 0.3, 2.5, 0xe4ecee, 0.38);
+      feel.spawnShockRing(splashPos, new THREE.Vector3(0, 1, 0), 0.15, 1.4, 0xffffff, 0.26);
       feel.spawnParticles({
         pos: splashPos,
         count: 14,
@@ -1807,8 +2621,80 @@ export class EnemySystem {
     return activeAttackers;
   }
 
+  private checkMonsterBowling(
+    e: EnemyEntity,
+    hSpd: number,
+    cameraRig: DontStarveCameraRig,
+    feel: GameFeelSystem,
+    world: CollisionWorld
+  ): void {
+    for (const other of this.enemies) {
+      if (other === e || other.dead || e.alreadyBowledIds.has(other.id)) continue;
+      const bx = other.position.x - e.position.x;
+      const bz = other.position.z - e.position.z;
+      const by = Math.abs(other.position.y - e.position.y);
+      const bDist = Math.hypot(bx, bz);
+
+      if (bDist < e.radius + other.radius + 0.2 && by < 1.65) {
+        e.alreadyBowledIds.add(other.id);
+        const nx = bDist > 0.01 ? bx / bDist : e.velocity.x / (hSpd || 1);
+        const nz = bDist > 0.01 ? bz / bDist : e.velocity.z / (hSpd || 1);
+
+        const transferSpd = Math.max(10.0, hSpd * 0.85) / Math.sqrt(other.mass);
+        other.velocity.set(nx * transferSpd, 4.2, nz * transferSpd);
+        other.isGrounded = false;
+        other.airbornePeakY = other.position.y;
+        other.state = 'knockback';
+        other.knockbackTimer = 0.42;
+        other.staggerTimer = 1.65;
+        other.hp -= 24;
+        other.hitFlashTimer = 0.12;
+        other.squash = 0.32;
+
+        if (e.state !== 'attack_active') {
+          e.hp -= 10;
+          if (e.state === 'tethered') {
+            e.tetherBashCooldown = 0.3;
+          } else {
+            e.velocity.x *= 0.5;
+            e.velocity.z *= 0.5;
+          }
+        }
+
+        const mid = e.position
+          .clone()
+          .lerp(other.position, 0.5)
+          .add(new THREE.Vector3(0, 0.85, 0));
+        feel.triggerHitstop(0.055);
+        feel.spawnImpactFlash(mid, cameraRig.heading, 1.3, 0xfff0d0);
+        feel.spawnParticles({
+          pos: mid,
+          count: 8,
+          color: 0x242220,
+          speedMin: 2.0,
+          speedMax: 6.5,
+          scale: 0.85,
+        });
+        sfx.playBowlingClash();
+        cameraRig.kickDirectional(nx, 0, nz, 2.7, 0.16);
+
+        if (other.hp <= 0) {
+          this.defeatEnemy(other, feel, world);
+        }
+      }
+    }
+  }
+
   public dispose(): void {
     this.enemies.forEach((e) => e.dispose(this.scene));
+    this.projectiles.forEach((p) => {
+      this.scene.remove(p.mesh);
+      p.mat.dispose();
+    });
+    this.shockwaves.forEach((w) => {
+      this.scene.remove(w.mesh);
+      w.mat.dispose();
+    });
     this.sharedDisposables.forEach((d) => d.dispose());
   }
 }
@@ -1833,10 +2719,6 @@ function createFourPointGlintGeometry(): THREE.BufferGeometry {
   return geo;
 }
 
-/**
- * Procedural minimalist Klei-style ink-and-parchment creature silhouettes
- * with diegetic battle-wear states (clean -> scuffed -> tattered).
- */
 function createEnemyTextureSet(
   kind: EnemyKind
 ): Record<`${WearLevel}_${EnemyPose}`, THREE.CanvasTexture> {
@@ -1878,13 +2760,11 @@ function drawKleiMonster(
   const crimson = '#a83c2c';
 
   if (kind === 'hound') {
-    // Scrappy spiky Don't Starve Shadow-Hound facing +X
     const bodyFill = wear === 'tattered' ? '#2c2725' : '#232220';
     const maneFill = '#191816';
     const baseY = 236;
     const stride = pose === 'move' ? 22 : pose === 'lunge' ? 34 : pose === 'windup' ? -14 : 0;
 
-    // Legs
     ctx.strokeStyle = ink;
     ctx.lineWidth = 11;
     const legs = [
@@ -1900,14 +2780,13 @@ function drawKleiMonster(
       ctx.stroke();
     }
 
-    // Jagged arched back & hunch
     const hunchY = pose === 'windup' ? 156 : 142;
     ctx.fillStyle = bodyFill;
     ctx.strokeStyle = ink;
     ctx.lineWidth = 6;
     ctx.beginPath();
     ctx.moveTo(46, 178);
-    ctx.lineTo(32, 156); // tail spike
+    ctx.lineTo(32, 156);
     ctx.lineTo(58, 152);
     ctx.lineTo(74, hunchY - 22);
     ctx.lineTo(96, hunchY - 6);
@@ -1921,12 +2800,11 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Snapping Wolf-Jaws Head (+X)
     const jawOpen = pose === 'windup' ? 18 : pose === 'lunge' ? 26 : 6;
     ctx.fillStyle = maneFill;
     ctx.beginPath();
     ctx.moveTo(156, 132);
-    ctx.lineTo(176, 96); // sharp ear
+    ctx.lineTo(176, 96);
     ctx.lineTo(192, 122);
     ctx.lineTo(236, 134 - jawOpen * 0.5);
     ctx.lineTo(190, 156);
@@ -1936,7 +2814,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Crisp white fangs
     ctx.fillStyle = bone;
     for (const fx of [198, 214, 226]) {
       ctx.beginPath();
@@ -1946,19 +2823,16 @@ function drawKleiMonster(
       ctx.fill();
     }
 
-    // Feral glowing eye
     ctx.fillStyle = pose === 'stagger' ? bone : pose === 'windup' ? '#fff3d6' : crimson;
     ctx.beginPath();
     ctx.ellipse(190, 134, 8, pose === 'stagger' ? 3 : 9, -0.2, 0, Math.PI * 2);
     ctx.fill();
   } else if (kind === 'boar') {
-    // Sturdy Bramble-Tusk Boar with heavy armored brow & curved tusks facing +X
     const hide = wear === 'tattered' ? '#4a3d33' : '#57483b';
     const armor = '#8f8470';
     const baseY = 238;
     const step = pose === 'move' ? 18 : pose === 'lunge' ? 26 : 0;
 
-    // Stocky hooves
     ctx.strokeStyle = ink;
     ctx.lineWidth = 14;
     for (const [x0, y0, x1, y1] of [
@@ -1973,7 +2847,6 @@ function drawKleiMonster(
       ctx.stroke();
     }
 
-    // Massive barrel torso with bramble dorsal ridge
     ctx.fillStyle = hide;
     ctx.strokeStyle = ink;
     ctx.lineWidth = 6.5;
@@ -1992,7 +2865,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Heavy Bony Frontal Shield-Plate & Curved Tusks (+X)
     const headDip = pose === 'windup' || pose === 'lunge' ? 14 : 0;
     ctx.fillStyle = armor;
     ctx.beginPath();
@@ -2004,7 +2876,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Giant upward-curving ivory tusk!
     ctx.fillStyle = bone;
     ctx.beginPath();
     ctx.moveTo(206, 178 + headDip * 0.5);
@@ -2014,7 +2885,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Angry small eye under brow
     ctx.fillStyle = pose === 'windup' ? '#fff4d4' : '#faf4e6';
     ctx.beginPath();
     ctx.arc(196, 144 + headDip, 7.5, 0, Math.PI * 2);
@@ -2024,22 +2894,97 @@ function drawKleiMonster(
     ctx.beginPath();
     ctx.arc(198, 145 + headDip, 3.2, 0, Math.PI * 2);
     ctx.fill();
+  } else if (kind === 'spitter') {
+    // Hunched Klei-inspired Bristle-Quill Spitter (spiny arachnid-urchin facing +X!)
+    const shell = wear === 'tattered' ? '#465242' : '#3a4638';
+    const baseY = 236;
+    const skitter = pose === 'move' ? 14 : pose === 'windup' ? -10 : 0;
+
+    // 4 spindly arachnid legs
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 9;
+    for (const [hx, hy, kx, ky, fx] of [
+      [88, 178, 56, 166, 46 - skitter],
+      [110, 182, 86, 188, 76 + skitter],
+      [148, 182, 174, 188, 184 - skitter],
+      [168, 176, 202, 164, 212 + skitter],
+    ]) {
+      ctx.beginPath();
+      ctx.moveTo(hx, hy);
+      ctx.lineTo(kx, ky);
+      ctx.lineTo(fx, baseY);
+      ctx.stroke();
+    }
+
+    // Spiky bone quills bristling from its back
+    const puff = pose === 'windup' ? 14 : 0;
+    ctx.fillStyle = bone;
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 5;
+    for (const [qx, qy, tx, ty] of [
+      [96, 128, 66 - puff, 76 - puff],
+      [120, 118, 114, 58 - puff],
+      [146, 124, 164 + puff, 70 - puff],
+      [76, 152, 34 - puff, 124],
+    ]) {
+      ctx.beginPath();
+      ctx.moveTo(qx - 9, qy);
+      ctx.lineTo(tx, ty);
+      ctx.lineTo(qx + 9, qy + 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Bulbous thorny carapace
+    const bodyY = pose === 'windup' ? 156 : 150;
+    ctx.fillStyle = shell;
+    ctx.lineWidth = 6.5;
+    ctx.beginPath();
+    ctx.ellipse(126, bodyY, 54, 42, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Snout/Spitter Maw (+X)
+    const open = pose === 'windup' || pose === 'lunge' ? 14 : 5;
+    ctx.fillStyle = '#242923';
+    ctx.beginPath();
+    ctx.moveTo(164, bodyY - 12);
+    ctx.lineTo(206, bodyY - open);
+    ctx.lineTo(194, bodyY + 4);
+    ctx.lineTo(206, bodyY + open + 6);
+    ctx.lineTo(164, bodyY + 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Cluster of 3 beady yellow-bone spider eyes!
+    const eyeCol = pose === 'windup' ? '#ff7c4d' : '#f4e6b8';
+    for (const [ex, ey, er] of [
+      [152, bodyY - 10, 8.5],
+      [170, bodyY - 4, 6],
+      [160, bodyY + 6, 5.5],
+    ]) {
+      ctx.fillStyle = eyeCol;
+      ctx.beginPath();
+      ctx.arc(ex, ey, er, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
   } else {
-    // Tall, eerie Klei-inspired One-Eyed Crag-Stalker Bird!
+    // Tall Klei-inspired One-Eyed Crag-Stalker Bird
     const plumage = wear === 'tattered' ? '#363a3b' : '#2a2f32';
     const baseY = 244;
     const legLift = pose === 'windup' ? 42 : pose === 'move' ? 22 : 0;
 
-    // Long spindly bird legs with 3-toed claws
     ctx.strokeStyle = '#756853';
     ctx.lineWidth = 8.5;
-    // Back leg
     ctx.beginPath();
     ctx.moveTo(116, 142);
     ctx.lineTo(100, 192 - legLift * 0.5);
     ctx.lineTo(112, baseY - legLift);
     ctx.stroke();
-    // Front supporting leg
+
     ctx.beginPath();
     ctx.moveTo(136, 142);
     ctx.lineTo(124, 194);
@@ -2053,7 +2998,6 @@ function drawKleiMonster(
     ctx.lineTo(158, baseY);
     ctx.stroke();
 
-    // Round feathered body + spiky crown
     const bodyY = pose === 'windup' ? 92 : pose === 'lunge' ? 124 : 112;
     ctx.fillStyle = plumage;
     ctx.strokeStyle = ink;
@@ -2063,7 +3007,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Crown feathers
     ctx.beginPath();
     ctx.moveTo(102, bodyY - 42);
     ctx.lineTo(92, bodyY - 74);
@@ -2073,7 +3016,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Heavy stone-chisel beak (+X)
     const beakDrop = pose === 'lunge' ? 24 : pose === 'windup' ? -16 : 0;
     ctx.fillStyle = '#9c927e';
     ctx.beginPath();
@@ -2084,7 +3026,6 @@ function drawKleiMonster(
     ctx.fill();
     ctx.stroke();
 
-    // Huge iconic staring Klei cyclops eye!
     ctx.fillStyle = '#faf5e6';
     ctx.beginPath();
     ctx.ellipse(138, bodyY - 2, 22, 25, 0, 0, Math.PI * 2);
@@ -2097,7 +3038,6 @@ function drawKleiMonster(
     ctx.fill();
   }
 
-  // Diegetic wear & battle-scars (jagged parchment/ash slashes across silhouette — zero HUD!)
   if (wear === 'scuffed' || wear === 'tattered') {
     ctx.strokeStyle = '#d8ccb4';
     ctx.lineWidth = 4.5;
