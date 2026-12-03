@@ -26,7 +26,6 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
   scene.background = new THREE.Color(0x242a2e);
   scene.fog = new THREE.Fog(0x242a2e, 58, 128);
 
-  // Clean matte lighting from original Courage prototype
   const hemiLight = new THREE.HemisphereLight(0xd8d6cc, 0x3b3d38, 0.95);
   scene.add(hemiLight);
 
@@ -45,13 +44,13 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
   scene.add(dirLight);
   scene.add(dirLight.target);
 
-  // Build 3D map geometry & collision acceleration structure
+  // Build 3D map geometry, grapple anchors & collision spatial structure
   const collision = new CollisionWorld();
   const world = buildPrototypeWorld(scene, collision);
 
-  // Kinesthetic Game Feel controller & Wilderness Enemy/Prop Playground
+  // Game Feel controller & Wilderness Combat Playground
   const feel = new GameFeelSystem(scene);
-  const enemies = new EnemySystem(scene, collision);
+  const enemies = new EnemySystem(scene, collision, world.anchors);
 
   // Camera & Character
   const cameraRig = new DontStarveCameraRig(width / height);
@@ -59,7 +58,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
   character.placeAt(0, 3.2, collision);
   cameraRig.update(1.0, character.position);
 
-  // Subtle diegetic ground aim-compass dot on terrain (minimalist, non-HUD spatial cue)
+  // Subtle diegetic ground aim-compass dot (non-HUD spatial cue)
   const reticleGeo = new THREE.RingGeometry(0.13, 0.2, 20);
   reticleGeo.rotateX(-Math.PI / 2);
   const reticleMat = new THREE.MeshBasicMaterial({
@@ -71,6 +70,21 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
   });
   const aimReticle = new THREE.Mesh(reticleGeo, reticleMat);
   scene.add(aimReticle);
+
+  // Subtle diegetic 3D world-space diamond cue snapping onto valid 3D grapple targets
+  const hookCueGeo = new THREE.RingGeometry(0.24, 0.31, 4);
+  const hookCueMat = new THREE.MeshBasicMaterial({
+    color: 0xf4ead2,
+    transparent: true,
+    opacity: 0.52,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    depthTest: false,
+  });
+  const hookCueMesh = new THREE.Mesh(hookCueGeo, hookCueMat);
+  hookCueMesh.visible = false;
+  hookCueMesh.renderOrder = 8;
+  scene.add(hookCueMesh);
 
   // Input state
   const keysDown = new Set<string>();
@@ -90,10 +104,6 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     hasPointerMoved = true;
   };
 
-  /**
-   * Projects mouse cursor onto the character's horizontal weapon plane so 3D cliffs/chasms
-   * never skew melee or rope-hook angles.
-   */
   const refreshCursorAim = () => {
     if (!hasPointerMoved) return;
     raycaster.setFromCamera(pointerNDC, cameraRig.camera);
@@ -106,17 +116,14 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
 
       if (dist > 0.08) {
         character.setAimDirection(dx / dist, dz / dist);
-
-        // Subtle camera look-ahead toward cursor (clamped to ~0.58m so it stays rock-steady)
-        const leadDist = Math.min(0.58, dist * 0.085);
+        const leadDist = Math.min(0.62, dist * 0.088);
         cameraRig.setAimLead((dx / dist) * leadDist, (dz / dist) * leadDist);
       }
 
-      // Position subtle terrain reticle on supporting ground along aim ray (clamped within hook range)
-      const clampedDist = Math.min(dist, 9.6);
+      const clampedDist = Math.min(dist, 11.0);
       const rx = character.position.x + character.aimX * clampedDist;
       const rz = character.position.z + character.aimZ * clampedDist;
-      const floor = collision.findSupportingFloor(rx, rz, character.position.y + 4.5, 1.0);
+      const floor = collision.findSupportingFloor(rx, rz, character.position.y + 5.2, 1.0);
       if (floor && floor.y >= -0.88) {
         aimReticle.visible = true;
         aimReticle.position.set(rx, floor.y + 0.035, rz);
@@ -142,7 +149,6 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     }
 
     if (!e.repeat) {
-      // Classic Don't Starve Q / E 45-degree camera rotation
       if (code === 'KeyQ' || code === 'BracketLeft' || code === 'Comma') {
         cameraRig.rotateStep(-1);
       } else if (code === 'KeyE' || code === 'BracketRight' || code === 'Period') {
@@ -152,7 +158,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
       } else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'ControlLeft') {
         character.requestDash();
       } else if (code === 'KeyF' || code === 'KeyK') {
-        character.requestHook();
+        character.onHookPress();
       } else if (code === 'KeyJ') {
         character.onAttackPress();
       }
@@ -165,6 +171,8 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     keysDown.delete(e.code);
     if (e.code === 'KeyJ') {
       character.onAttackRelease();
+    } else if (e.code === 'KeyF' || e.code === 'KeyK') {
+      character.onHookRelease();
     }
   };
 
@@ -172,6 +180,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     keysDown.clear();
     isOrbitDragging = false;
     character.onAttackRelease();
+    character.onHookRelease();
   };
 
   const onPointerDown = (e: PointerEvent) => {
@@ -182,16 +191,12 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     lastPointerX = e.clientX;
 
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
-      // Middle-click or Alt + Left-drag: free Don't Starve camera orbit
       isOrbitDragging = true;
     } else if (e.button === 0) {
-      // Left Click: Tap = Rhythmic Momentum Combo / Air Plunge | Hold & Release = Home-Run Smash!
       character.onAttackPress();
     } else if (e.button === 2) {
-      // Right Click: Scrappy Rope-Hook (Yank / Slingshot / Boulder-Pull / Zip-Vault / Snare!)
-      character.requestHook();
+      character.onHookPress();
     } else if (e.button === 3 || e.button === 4) {
-      // Side mouse button convenience for Dash!
       character.requestDash();
     }
   };
@@ -215,6 +220,9 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     if (e.button === 0) {
       isOrbitDragging = false;
       character.onAttackRelease();
+    }
+    if (e.button === 2) {
+      character.onHookRelease();
     }
   };
 
@@ -248,14 +256,15 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
   dom.addEventListener('wheel', onWheel, { passive: false });
   dom.addEventListener('contextmenu', onContextMenu);
 
-  // Main Game Loop
   const clock = new THREE.Clock();
   const moveInputXZ = new THREE.Vector2();
   let animFrameId = 0;
+  let cueSpin = 0;
 
   const animate = () => {
     animFrameId = requestAnimationFrame(animate);
     const rawDt = Math.min(clock.getDelta(), 0.05);
+    cueSpin += rawDt * 2.2;
 
     // 1. Step Hitstop & Slow-Mo Time Modulation
     const { simDt } = feel.stepTime(rawDt);
@@ -276,7 +285,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
 
     refreshCursorAim();
 
-    // 3. Step Wilderness Enemies, Sparring Totems & Loose Boulders
+    // 3. Step Wilderness Enemies, Projectiles, Shockwaves, Totems & Boulders
     const activeEnemyAttacks = enemies.update(
       rawDt,
       simDt,
@@ -286,7 +295,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
       collision
     );
 
-    // 4. Step Player Movement, Combat State Machine & 3D Collisions
+    // 4. Step Player Movement, Combat State Machine & Grappling Hook
     character.update(
       rawDt,
       simDt,
@@ -298,10 +307,10 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
       feel
     );
 
-    // 5. Step Slash Arcs, Shockwave Rings & Tactile Debris Particles
+    // 5. Step Slash Arcs, Streaks, Shockwave Rings & Debris
     feel.update(rawDt, simDt, collision);
 
-    // 6. Keep directional shadow frustum centered near player across the island
+    // 6. Keep directional shadow frustum centered near player
     dirLight.target.position.set(character.position.x, 0, character.position.z);
     dirLight.position.set(
       character.position.x + 24,
@@ -309,7 +318,7 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
       character.position.z + 18
     );
 
-    // Subtle diegetic reticle pulse when Courage Surge is active
+    // Diegetic reticle & 3D grapple lock cue (minimalist, zero HUD!)
     if (character.courageSurgeTimer > 0) {
       reticleMat.color.setHex(0xff9668);
       reticleMat.opacity = 0.48;
@@ -318,7 +327,32 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
       reticleMat.opacity = 0.25;
     }
 
-    // 7. Update Don't Starve Camera Rig (runs on rawDt so spring kicks feel crisp during hitstop!)
+    const preview = character.previewHookTarget;
+    if (preview && preview.kind !== 'wall') {
+      hookCueMesh.visible = true;
+      hookCueMesh.position.copy(preview.point);
+      hookCueMesh.quaternion.copy(cameraRig.camera.quaternion);
+      hookCueMesh.rotateZ(cueSpin);
+      const pulse = 0.92 + Math.sin(cueSpin * 3.5) * 0.1;
+      hookCueMesh.scale.setScalar(pulse);
+      if (preview.kind === 'enemy' && preview.enemy.isInterruptibleWindup) {
+        hookCueMat.color.setHex(0xff7e50);
+        hookCueMat.opacity = 0.78;
+      } else if (preview.kind === 'projectile') {
+        hookCueMat.color.setHex(0xffd288);
+        hookCueMat.opacity = 0.78;
+      } else if (preview.kind === 'anchor' || preview.kind === 'ledge') {
+        hookCueMat.color.setHex(0xefe6cf);
+        hookCueMat.opacity = 0.56;
+      } else {
+        hookCueMat.color.setHex(0xe8dfc8);
+        hookCueMat.opacity = 0.42;
+      }
+    } else {
+      hookCueMesh.visible = false;
+    }
+
+    // 7. Update Don't Starve Camera Rig
     cameraRig.update(rawDt, character.position);
 
     // 8. Render
@@ -347,6 +381,8 @@ export function mountPrototypeScene(container: HTMLElement): () => void {
     world.dispose();
     reticleGeo.dispose();
     reticleMat.dispose();
+    hookCueGeo.dispose();
+    hookCueMat.dispose();
     renderer.dispose();
     if (dom.parentElement === container) {
       container.removeChild(dom);

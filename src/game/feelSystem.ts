@@ -26,6 +26,13 @@ interface ImpactBurstEffect {
   duration: number;
 }
 
+interface KineticStreakEffect {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  duration: number;
+}
+
 interface DebrisParticle {
   mesh: THREE.Mesh;
   mat: THREE.MeshLambertMaterial;
@@ -57,6 +64,7 @@ export class GameFeelSystem {
   private readonly slashArcs: SlashArcEffect[] = [];
   private readonly shockRings: ShockRingEffect[] = [];
   private readonly impactBursts: ImpactBurstEffect[] = [];
+  private readonly streaks: KineticStreakEffect[] = [];
   private readonly particles: DebrisParticle[] = [];
   private readonly ghosts: GhostEcho[] = [];
 
@@ -64,6 +72,7 @@ export class GameFeelSystem {
   private readonly sharedImpactGeo: THREE.BufferGeometry;
   private readonly sharedChipGeo: THREE.DodecahedronGeometry;
   private readonly sharedGhostGeo: THREE.PlaneGeometry;
+  private readonly sharedStreakGeo: THREE.CylinderGeometry;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -76,6 +85,10 @@ export class GameFeelSystem {
 
     this.sharedGhostGeo = new THREE.PlaneGeometry(1.55, 1.92);
     this.sharedGhostGeo.translate(0, 0.96, 0);
+
+    this.sharedStreakGeo = new THREE.CylinderGeometry(0.025, 0.09, 1.0, 5);
+    this.sharedStreakGeo.rotateX(Math.PI / 2);
+    this.sharedStreakGeo.translate(0, 0, 0.5);
   }
 
   public triggerHitstop(seconds: number): void {
@@ -92,9 +105,6 @@ export class GameFeelSystem {
     return this.hitstopTimer > 0;
   }
 
-  /**
-   * Advances time modulation and returns simulation delta time (0 during hitstop!).
-   */
   public stepTime(rawDt: number): { simDt: number; inHitstop: boolean; timeScale: number } {
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - rawDt);
@@ -105,16 +115,12 @@ export class GameFeelSystem {
     if (this.slowMoTimer > 0) {
       this.slowMoTimer = Math.max(0, this.slowMoTimer - rawDt);
       const t = 1 - this.slowMoTimer / this.slowMoDuration;
-      // Ease smoothly back from minScale to 1.0
       timeScale = THREE.MathUtils.lerp(this.slowMoMinScale, 1.0, t * t);
     }
 
     return { simDt: rawDt * timeScale, inHitstop: false, timeScale };
   }
 
-  /**
-   * Spawns a crisp tapered melee swing arc in 3D world space.
-   */
   public spawnSlashArc(opts: {
     origin: THREE.Vector3;
     dirX: number;
@@ -122,6 +128,7 @@ export class GameFeelSystem {
     radius: number;
     arcAngle: number;
     swingDir: 1 | -1;
+    tiltX?: number;
     tiltZ?: number;
     color?: number;
     duration?: number;
@@ -145,6 +152,7 @@ export class GameFeelSystem {
     const yaw = Math.atan2(opts.dirX, opts.dirZ);
     mesh.rotation.order = 'YXZ';
     mesh.rotation.y = yaw;
+    mesh.rotation.x = opts.tiltX ?? 0;
     mesh.rotation.z = opts.tiltZ ?? 0;
     this.scene.add(mesh);
 
@@ -153,14 +161,38 @@ export class GameFeelSystem {
       mat,
       age: 0,
       duration: opts.duration ?? 0.135,
-      spinSpeed: opts.swingDir * 4.2,
+      spinSpeed: opts.swingDir * 4.4,
       startScale: 0.94,
     });
   }
 
   /**
-   * Spawns a stark 2-frame-style impact flash billboard at the exact point of contact.
+   * Spawns a razor-sharp 3D motion smear streak between two world points.
    */
+  public spawnStreak(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    color = 0xfaf2dc,
+    thickness = 1.0,
+    duration = 0.14
+  ): void {
+    const len = from.distanceTo(to);
+    if (len < 0.08) return;
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.sharedStreakGeo, mat);
+    mesh.position.copy(from);
+    mesh.lookAt(to);
+    mesh.scale.set(thickness, thickness, len);
+    this.scene.add(mesh);
+
+    this.streaks.push({ mesh, mat, age: 0, duration });
+  }
+
   public spawnImpactFlash(
     pos: THREE.Vector3,
     cameraHeading: number,
@@ -192,9 +224,6 @@ export class GameFeelSystem {
     });
   }
 
-  /**
-   * Spawns an expanding ground or wall shockwave ring aligned to `normal`.
-   */
   public spawnShockRing(
     pos: THREE.Vector3,
     normal: THREE.Vector3,
@@ -226,9 +255,6 @@ export class GameFeelSystem {
     });
   }
 
-  /**
-   * Spawns tactile physical fragments (dust clods, stone chips, wood splinters, shadow ash, sea spray).
-   */
   public spawnParticles(opts: {
     pos: THREE.Vector3;
     count: number;
@@ -290,9 +316,6 @@ export class GameFeelSystem {
     }
   }
 
-  /**
-   * Spawns a subtle paper-cutout afterimage during crisp dashes or Courage Counters.
-   */
   public spawnPaperGhost(
     pos: THREE.Vector3,
     cameraHeading: number,
@@ -322,7 +345,6 @@ export class GameFeelSystem {
   }
 
   public update(rawDt: number, simDt: number, world: CollisionWorld): void {
-    // Impact flashes tick on rawDt so they punctuate hitstop frames crisply
     for (let i = this.impactBursts.length - 1; i >= 0; i--) {
       const b = this.impactBursts[i];
       b.age += rawDt;
@@ -337,8 +359,22 @@ export class GameFeelSystem {
       }
     }
 
-    // Slash arcs advance slowly during hitstop (25%) and full speed otherwise
     const vfxDt = this.hitstopTimer > 0 ? rawDt * 0.22 : Math.max(simDt, rawDt * 0.5);
+
+    for (let i = this.streaks.length - 1; i >= 0; i--) {
+      const st = this.streaks[i];
+      st.age += vfxDt;
+      const t = st.age / st.duration;
+      if (t >= 1) {
+        this.scene.remove(st.mesh);
+        st.mat.dispose();
+        this.streaks.splice(i, 1);
+      } else {
+        st.mat.opacity = (1 - t) * 0.85;
+        st.mesh.scale.x *= 1 - vfxDt * 4.0;
+        st.mesh.scale.y *= 1 - vfxDt * 4.0;
+      }
+    }
 
     for (let i = this.slashArcs.length - 1; i >= 0; i--) {
       const s = this.slashArcs[i];
@@ -386,7 +422,6 @@ export class GameFeelSystem {
       }
     }
 
-    // Physical debris particles
     const partDt = this.hitstopTimer > 0 ? rawDt * 0.12 : simDt;
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
@@ -406,7 +441,6 @@ export class GameFeelSystem {
       p.mesh.rotation.x += p.rx * partDt;
       p.mesh.rotation.y += p.ry * partDt;
 
-      // Subtle bounce off supporting terrain floor
       if (p.vy < 0) {
         const fl = world.findSupportingFloor(
           p.mesh.position.x,
@@ -441,6 +475,10 @@ export class GameFeelSystem {
       this.scene.remove(b.mesh);
       b.mat.dispose();
     });
+    this.streaks.forEach((st) => {
+      this.scene.remove(st.mesh);
+      st.mat.dispose();
+    });
     this.particles.forEach((p) => {
       this.scene.remove(p.mesh);
       p.mat.dispose();
@@ -453,6 +491,7 @@ export class GameFeelSystem {
     this.sharedImpactGeo.dispose();
     this.sharedChipGeo.dispose();
     this.sharedGhostGeo.dispose();
+    this.sharedStreakGeo.dispose();
   }
 }
 
@@ -472,7 +511,6 @@ function createTaperedArcGeometry(
 
   for (let i = 0; i <= segs; i++) {
     const u = i / segs;
-    // Leading edge (u = 1 in swing direction) is wider and brighter; trailing tail tapers to ink
     const progress = swingDir > 0 ? u : 1 - u;
     const thickness = outerRadius * 0.44 * Math.sin(Math.pow(progress, 0.65) * Math.PI);
     const angle = (u - 0.5) * arcSpan;

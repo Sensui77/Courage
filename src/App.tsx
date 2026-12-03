@@ -7,7 +7,6 @@ export function App() {
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-
     const unmount = mountPrototypeScene(container);
     return () => {
       unmount();
@@ -17,8 +16,9 @@ export function App() {
   return (
     <div
       ref={containerRef}
+      tabIndex={0}
       onPointerDown={() => window.focus()}
-      className="h-screen w-screen overflow-hidden bg-[#242a2e]"
+      className="h-screen w-screen overflow-hidden bg-[#242a2e] outline-none"
     />
   );
 }

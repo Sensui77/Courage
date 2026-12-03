@@ -15,27 +15,25 @@ export class DontStarveCameraRig {
   public readonly focus = new THREE.Vector3(0, 1.2, 2);
   private initialized = false;
 
-  // 2nd-order damped harmonic springs for directional Game Feel impulses (not noisy random shake)
+  // 2nd-order damped harmonic springs for directional Game Feel impulses
   private readonly springOffset = new THREE.Vector3();
   private readonly springVel = new THREE.Vector3();
   private zoomPunch = 0;
   private zoomPunchVel = 0;
+  private dynamicZoomOffset = 0;
+  private targetDynamicZoomOffset = 0;
   private chargeTension = 0;
+  private rollAngle = 0;
+  private rollVel = 0;
   private trauma = 0;
   private traumaPhase = 0;
   private readonly aimLead = new THREE.Vector2();
   private readonly targetAimLead = new THREE.Vector2();
 
   constructor(aspect: number) {
-    // Narrow ~32 deg FOV gives Don't Starve's flat paper-diorama depth compression
-    // while preserving genuine 3D parallax across real multi-elevation terrain.
     this.camera = new THREE.PerspectiveCamera(32, aspect, 0.5, 220);
   }
 
-  /**
-   * Applies a directional spring velocity kick so every strike, wall-splat, or plunge
-   * carries unmistakable physical direction and mass.
-   */
   public kickDirectional(dx: number, dy: number, dz: number, impulse: number, addTrauma = 0): void {
     this.springVel.x += dx * impulse;
     this.springVel.y += dy * impulse;
@@ -45,11 +43,16 @@ export class DontStarveCameraRig {
     }
   }
 
-  /**
-   * Subtle spring zoom punch (negative = momentary snap-in for heavy impact).
-   */
   public punchZoom(velImpulse: number): void {
     this.zoomPunchVel += velImpulse;
+  }
+
+  public addRollImpulse(radVel: number): void {
+    this.rollVel += radVel;
+  }
+
+  public setDynamicZoomOffset(offset: number): void {
+    this.targetDynamicZoomOffset = THREE.MathUtils.clamp(offset, -0.06, 0.16);
   }
 
   public setChargeTension(tension01: number): void {
@@ -66,7 +69,6 @@ export class DontStarveCameraRig {
   }
 
   public rotateStep(direction: -1 | 1): void {
-    // Snap to clean 45-degree increments just like Don't Starve
     const currentStep = Math.round(this.targetHeading / STEP_ANGLE);
     this.targetHeading = (currentStep + direction) * STEP_ANGLE;
   }
@@ -79,12 +81,7 @@ export class DontStarveCameraRig {
     this.targetZoom = THREE.MathUtils.clamp(this.targetZoom + delta, 0.0, 1.0);
   }
 
-  /**
-   * Converts screen-space (right, up/forward) input in [-1, 1] into world XZ unit vector.
-   */
   public inputToWorldXZ(rightInput: number, forwardInput: number, out = new THREE.Vector2()): THREE.Vector2 {
-    // Camera sits at offset (+sin(heading), +cos(heading)) * horizDist from focus,
-    // so looking FROM camera TO focus points along (-sin(heading), -cos(heading)).
     const sinH = Math.sin(this.heading);
     const cosH = Math.cos(this.heading);
 
@@ -116,8 +113,8 @@ export class DontStarveCameraRig {
       this.zoom = this.targetZoom;
       this.initialized = true;
     } else {
-      const xzAlpha = 1 - Math.exp(-12 * dt);
-      const yAlpha = 1 - Math.exp(-8.5 * dt);
+      const xzAlpha = 1 - Math.exp(-13 * dt);
+      const yAlpha = 1 - Math.exp(-9.5 * dt);
       const rotAlpha = 1 - Math.exp(-11 * dt);
       const zoomAlpha = 1 - Math.exp(-10 * dt);
 
@@ -129,21 +126,28 @@ export class DontStarveCameraRig {
       this.zoom = THREE.MathUtils.lerp(this.zoom, this.targetZoom, zoomAlpha);
     }
 
-    // Step 2nd-order damped directional spring (stiffness = 280, damping = 22)
+    const dynAlpha = 1 - Math.exp(-5.5 * dt);
+    this.dynamicZoomOffset = THREE.MathUtils.lerp(
+      this.dynamicZoomOffset,
+      this.targetDynamicZoomOffset,
+      dynAlpha
+    );
+
     const stepDt = Math.min(dt, 0.033);
-    const kSpring = 280;
-    const damp = 22;
+    const kSpring = 285;
+    const damp = 23;
     this.springVel.x += (-kSpring * this.springOffset.x - damp * this.springVel.x) * stepDt;
     this.springVel.y += (-kSpring * this.springOffset.y - damp * this.springVel.y) * stepDt;
     this.springVel.z += (-kSpring * this.springOffset.z - damp * this.springVel.z) * stepDt;
     this.springOffset.addScaledVector(this.springVel, stepDt);
 
-    // Step zoom punch spring
-    this.zoomPunchVel += (-210 * this.zoomPunch - 19 * this.zoomPunchVel) * stepDt;
+    this.zoomPunchVel += (-215 * this.zoomPunch - 19 * this.zoomPunchVel) * stepDt;
     this.zoomPunch += this.zoomPunchVel * stepDt;
 
-    // Subtle high-frequency physical vibration for heavy impacts or peak charge tension
-    this.trauma = Math.max(0, this.trauma - dt * 2.9);
+    this.rollVel += (-260 * this.rollAngle - 24 * this.rollVel) * stepDt;
+    this.rollAngle = THREE.MathUtils.clamp(this.rollAngle + this.rollVel * stepDt, -0.045, 0.045);
+
+    this.trauma = Math.max(0, this.trauma - dt * 3.0);
     this.traumaPhase += dt * 58;
     const vibAmt = this.trauma * this.trauma * 0.14 + this.chargeTension * 0.018;
     const jitterX = Math.sin(this.traumaPhase * 1.7) * vibAmt;
@@ -151,13 +155,11 @@ export class DontStarveCameraRig {
     const jitterZ = Math.cos(this.traumaPhase * 1.3) * vibAmt;
 
     const effectiveZoom = THREE.MathUtils.clamp(
-      this.zoom + this.zoomPunch - this.chargeTension * 0.032,
+      this.zoom + this.dynamicZoomOffset + this.zoomPunch - this.chargeTension * 0.035,
       0.0,
       1.0
     );
 
-    // Authentic Klei FollowCamera behavior: closer zoom pitches slightly flatter (~35 deg),
-    // wider zoom pitches slightly steeper (~48 deg) for superior terrain legibility.
     const distance = THREE.MathUtils.lerp(15.5, 39.0, effectiveZoom);
     const pitchDeg = THREE.MathUtils.lerp(35.0, 48.0, effectiveZoom);
     const pitchRad = THREE.MathUtils.degToRad(pitchDeg);
@@ -175,5 +177,8 @@ export class DontStarveCameraRig {
 
     this.camera.position.set(camX, camY, camZ);
     this.camera.lookAt(fx, fy, fz);
+    if (Math.abs(this.rollAngle) > 1e-4) {
+      this.camera.rotateZ(this.rollAngle);
+    }
   }
 }

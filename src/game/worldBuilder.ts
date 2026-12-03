@@ -4,6 +4,14 @@ import { CollisionWorld } from './collisionWorld';
 const SEA_FLOOR_Y = -2.2;
 const WATER_Y = -1.05;
 
+export interface HookAnchor {
+  id: number;
+  position: THREE.Vector3; // exact iron-ring grapple point
+  landingPos: THREE.Vector3; // walkable spot right beside/behind post on high ledge
+  radius: number;
+  ringMesh: THREE.Mesh;
+}
+
 interface Palette {
   lowTurf: THREE.MeshLambertMaterial;
   midTurf: THREE.MeshLambertMaterial;
@@ -17,14 +25,17 @@ interface Palette {
   timber: THREE.MeshLambertMaterial;
   darkTimber: THREE.MeshLambertMaterial;
   boulder: THREE.MeshLambertMaterial;
+  ironRing: THREE.MeshLambertMaterial;
   edgeLine: THREE.LineBasicMaterial;
 }
 
 export function buildPrototypeWorld(
   scene: THREE.Scene,
   collision: CollisionWorld
-): { dispose: () => void } {
+): { anchors: HookAnchor[]; dispose: () => void } {
   const disposables: Array<{ dispose: () => void }> = [];
+  const anchors: HookAnchor[] = [];
+  let nextAnchorId = 1;
   const mapGroup = new THREE.Group();
   scene.add(mapGroup);
 
@@ -61,6 +72,7 @@ export function buildPrototypeWorld(
     timber: makeMat(0x73563d, false),
     darkTimber: makeMat(0x4d3a2a, false),
     boulder: makeMat(0x5b5d58, false),
+    ironRing: makeMat(0xd5ccb8, false),
     edgeLine,
   };
 
@@ -87,10 +99,6 @@ export function buildPrototypeWorld(
     }
   };
 
-  /**
-   * Builds a solid 3D terrain block with vertical cliff sides and a separate top cap
-   * with world-space planar UVs so prototype grid lines stay uniform across all block sizes.
-   */
   const addTerrainBlock = (
     x0: number,
     x1: number,
@@ -112,16 +120,12 @@ export function buildPrototypeWorld(
     applyWorldBoxUVs(boxGeo, cx, cy, cz);
     disposables.push(boxGeo);
 
-    // BoxGeometry material order: +x, -x, +y (top), -y (bottom), +z, -z
     const mats = [sideMat, sideMat, topMat, sideMat, sideMat, sideMat];
     const mesh = new THREE.Mesh(boxGeo, mats);
     mesh.position.set(cx, cy, cz);
     registerMesh(mesh, true, true, true, true);
   };
 
-  /**
-   * Builds a solid 3D wedge ramp whose top surface slopes smoothly along X or Z.
-   */
   const addRamp = (
     x0: number,
     x1: number,
@@ -134,10 +138,9 @@ export function buildPrototypeWorld(
     sideMat: THREE.Material = pal.cliffRock,
     bottomY: number = SEA_FLOOR_Y
   ) => {
-    // Corner heights (y00 at x0,z0; y10 at x1,z0; y11 at x1,z1; y01 at x0,z1)
-    const y00 = axis === 'x' ? yAtMin : yAtMin;
+    const y00 = yAtMin;
     const y10 = axis === 'x' ? yAtMax : yAtMin;
-    const y11 = axis === 'x' ? yAtMax : yAtMax;
+    const y11 = yAtMax;
     const y01 = axis === 'x' ? yAtMin : yAtMax;
 
     const { topGeo, sideGeo } = createSlopedPrismGeometries(
@@ -160,9 +163,6 @@ export function buildPrototypeWorld(
     registerMesh(topMesh, true, true, true, true);
   };
 
-  /**
-   * Builds a solid cut-stone staircase from yStart to yEnd in `steps` increments.
-   */
   const addStaircase = (
     x0: number,
     x1: number,
@@ -214,7 +214,6 @@ export function buildPrototypeWorld(
   waterMesh.position.y = WATER_Y;
   waterMesh.receiveShadow = true;
   mapGroup.add(waterMesh);
-  // Register sea plane as floor below MIN_SAFE_LAND_Y so cliff-edge safety knows where ocean is
   collision.addMesh(waterMesh, false, true);
 
   // =========================================================================
@@ -224,62 +223,37 @@ export function buildPrototypeWorld(
   addTerrainBlock(-2.8, 2.8, 0.5, 8.5, 0.6, pal.lowTurf);
   addTerrainBlock(2.8, 7.5, -3.5, 8.5, 0.6, pal.lowTurf);
   addTerrainBlock(7.5, 13.5, 4.5, 11.5, 0.6, pal.lowTurf);
-
-  // Subtle raised dirt crossroads pad in center of spawn meadow (0.14m curb — effortless walk)
   addTerrainBlock(-2.2, 2.2, 1.4, 5.4, 0.72, pal.dirtPath, pal.cutStone, 0.5);
 
   // =========================================================================
   // 3. SUNKEN CANYON TRENCH & NORTHERN BASIN (y = -0.4)
   // =========================================================================
-  // Descent ramp from Central Meadow (z = +0.5, y = 0.6) down into Canyon (z = -3.5, y = -0.4)
   addRamp(-2.8, 2.8, -3.5, 0.5, 'z', -0.4, 0.6, pal.dirtPath);
-
-  // Canyon floor running right beneath the High Viaduct Bridge!
   addTerrainBlock(-7.5, 7.5, -14.0, -3.5, -0.4, pal.canyonFloor);
-
-  // Northern Canyon Basin opening toward the northern sea cove
   addTerrainBlock(-9.5, 9.5, -21.5, -14.0, -0.4, pal.canyonFloor);
   addTerrainBlock(-6.0, 6.5, -24.5, -21.5, -0.65, pal.shoreShale);
 
   // =========================================================================
   // 4. WESTERN CITADEL STAIRS, TERRACES & HIGH LOOKOUT SUMMIT (y = 2.0 -> 3.4 -> 5.6)
   // =========================================================================
-  // Lower stairs from Central Meadow (x = -7.5, y = 0.6) up Westward to Mid Terrace (x = -12.0, y = 2.0)
   addStaircase(-12.0, -7.5, 1.5, 5.5, '-x', 0.6, 2.0, 5, pal.cutStone);
-
-  // West Mid Terrace (y = 2.0)
   addTerrainBlock(-16.5, -12.0, -3.5, 6.5, 2.0, pal.midTurf);
   addTerrainBlock(-12.0, -7.5, 5.5, 8.5, 2.0, pal.midTurf);
-
-  // Upper stairs climbing Northward from z = -3.5 (y = 2.0) to z = -8.0 (y = 3.4)
   addStaircase(-16.0, -12.2, -8.0, -3.5, '-z', 2.0, 3.4, 5, pal.cutStone);
   addTerrainBlock(-16.5, -16.0, -8.0, -3.5, 3.1, pal.cutStone);
-
-  // West Highland Plateau (y = 3.4) — connects directly to West end of Viaduct Bridge!
   addTerrainBlock(-16.5, -7.5, -14.0, -8.0, 3.4, pal.highTurf);
   addTerrainBlock(-12.2, -7.5, -8.0, 1.5, 3.4, pal.highTurf);
-
-  // North-West Return Staircase: climbs from Northern Basin (x = -9.5, y = -0.4)
-  // Westward up to North-West Highland Terrace (x = -16.5, y = 3.4)
   addStaircase(-16.5, -9.5, -18.0, -14.0, '-x', -0.4, 3.4, 11, pal.cutStone);
   addTerrainBlock(-21.0, -16.5, -18.0, -8.0, 3.4, pal.highTurf);
-
-  // Summit Switchback Ramp: rises Southward from z = -8.0 (y = 3.4) to z = +0.5 (y = 5.6)
   addRamp(-21.0, -16.5, -8.0, 0.5, 'z', 3.4, 5.6, pal.dirtPath);
-
-  // High Lookout Summit Plateau (y = 5.6) — towering 6+ meters above canyon!
   addTerrainBlock(-22.5, -15.5, 0.5, 8.0, 5.6, pal.summitSlate);
-  // Small summit dais / altar stone (y = 5.95, 0.35m step)
   addTerrainBlock(-20.5, -17.5, 2.8, 5.8, 5.95, pal.cutStone, pal.cliffRock, 5.5);
 
   // =========================================================================
   // 5. HIGH TIMBER & STONE VIADUCT BRIDGE (Spans x: -7.5 .. +7.5 over Canyon!)
   // =========================================================================
-  // Walkable bridge deck slab: top at y = 3.42, bottom ceiling at y = 3.06
-  // Canyon floor below is at y = -0.4 -> 3.46 units of clear headroom underneath!
   addTerrainBlock(-7.6, 7.6, -9.2, -5.8, 3.42, pal.timber, pal.darkTimber, 3.06);
 
-  // Decorative transverse plank ribs along bridge deck (thin 0.03m visual relief)
   for (let px = -6.8; px <= 6.8; px += 1.36) {
     const plankGeo = new THREE.BoxGeometry(0.45, 0.04, 3.25);
     disposables.push(plankGeo);
@@ -288,16 +262,13 @@ export function buildPrototypeWorld(
     registerMesh(plank, false, false, false, false);
   }
 
-  // Solid bridge side guard-curbs & timber posts (prevent accidental walk-off while preserving view)
   const addBridgeRail = (zCenter: number) => {
-    // Continuous curb beam
     const railGeo = new THREE.BoxGeometry(15.0, 0.62, 0.28);
     disposables.push(railGeo);
     const rail = new THREE.Mesh(railGeo, pal.darkTimber);
     rail.position.set(0, 3.42 + 0.31, zCenter);
     registerMesh(rail, true, false, true, true);
 
-    // Upright posts
     for (let px = -7.0; px <= 7.0; px += 3.5) {
       const postGeo = new THREE.BoxGeometry(0.36, 0.95, 0.36);
       disposables.push(postGeo);
@@ -309,7 +280,6 @@ export function buildPrototypeWorld(
   addBridgeRail(-9.08);
   addBridgeRail(-5.92);
 
-  // Tall stone support piers flanking the wide canyon underpass (leaves 9.8m wide central path!)
   const addBridgePier = (px: number) => {
     addTerrainBlock(px - 0.75, px + 0.75, -9.25, -5.75, 3.08, pal.cutStone, pal.cutStone, -0.5);
   };
@@ -319,17 +289,10 @@ export function buildPrototypeWorld(
   // =========================================================================
   // 6. EASTERN HIGHLAND PLATEAU, EARTHEN RAMP & BASALT STEPPING CASCADE
   // =========================================================================
-  // Sweeping earthen ramp from Far-East Lower Apron (z = +4.5, y = 0.6) up to East Highland (z = -4.5, y = 3.4)
   addRamp(7.5, 12.5, -4.5, 4.5, 'z', 3.4, 0.6, pal.dirtPath);
-
-  // East Highland Plateau (y = 3.4) — meets East end of Viaduct Bridge
   addTerrainBlock(7.5, 18.5, -13.5, -4.5, 3.4, pal.highTurf);
-
-  // North-East Overlook Spur (y = 4.3, accessed via 3 wide stone steps)
   addStaircase(10.5, 16.5, -15.3, -13.5, '-z', 3.4, 4.3, 3, pal.cutStone);
   addTerrainBlock(9.5, 18.0, -20.5, -15.3, 4.3, pal.summitSlate);
-
-  // South-East Basalt Terraced Cascade (walk down OR hop up with Spacebar!)
   addTerrainBlock(12.5, 18.8, -4.5, -0.5, 2.6, pal.midTurf);
   addTerrainBlock(12.5, 19.2, -0.5, 3.8, 1.75, pal.midTurf);
   addTerrainBlock(13.5, 19.0, 3.8, 8.8, 0.95, pal.lowTurf);
@@ -337,13 +300,10 @@ export function buildPrototypeWorld(
   // =========================================================================
   // 7. SOUTHERN COASTAL BLUFFS, SHORELINE & TIMBER PIER
   // =========================================================================
-  // Stepped coastal terraces leading to water
   addTerrainBlock(-3.5, 7.5, 8.5, 13.5, 0.2, pal.lowTurf);
   addTerrainBlock(-4.5, 9.5, 13.5, 16.8, -0.22, pal.shoreShale);
-
-  // Timber Pier / Jetty extending out over the dark ocean
   addTerrainBlock(0.6, 3.6, 16.4, 24.5, 0.08, pal.timber, pal.darkTimber, -0.22);
-  // Pier pilings standing in the sea
+
   for (const pz of [18.0, 21.0, 24.0]) {
     for (const px of [0.85, 3.35]) {
       const pileGeo = new THREE.CylinderGeometry(0.18, 0.2, 2.3, 8);
@@ -354,12 +314,11 @@ export function buildPrototypeWorld(
     }
   }
 
-  // South-West Coastal Bluff Ramp & Overlook (y = 0.6 -> 1.9)
   addRamp(-7.5, -3.5, 8.5, 13.5, 'z', 0.6, 1.9, pal.dirtPath);
   addTerrainBlock(-12.5, -3.5, 13.5, 18.5, 1.9, pal.midTurf);
 
   // =========================================================================
-  // 8. MINIMALIST 3D ROCK MONOLITHS & BOULDERS (Spatial Landmarks on Map)
+  // 8. MINIMALIST 3D ROCK MONOLITHS & BOULDERS
   // =========================================================================
   const addRockFormation = (
     x: number,
@@ -379,7 +338,6 @@ export function buildPrototypeWorld(
     registerMesh(rock, true, false, true, true);
   };
 
-  // Sparse, deliberate geometric rock landmarks on cliffs and plateaus
   addRockFormation(-5.6, 0.6, 6.2, 1.1, 1.25, 0.95, 0.5);
   addRockFormation(5.8, 0.6, -1.5, 0.95, 1.1, 0.9, 1.2);
   addRockFormation(-20.8, 5.6, 6.4, 1.35, 1.9, 1.15, 0.8);
@@ -387,7 +345,6 @@ export function buildPrototypeWorld(
   addRockFormation(-10.6, 1.9, 16.6, 1.2, 1.45, 1.0, 0.3);
   addRockFormation(6.4, -0.4, -18.8, 1.25, 1.4, 1.1, 1.7);
 
-  // Low sea stacks out in the surrounding dark water (purely visual map framing)
   const addSeaStack = (x: number, z: number, sx: number, sy: number, sz: number, rot: number) => {
     const geo = new THREE.DodecahedronGeometry(1.0, 0);
     disposables.push(geo);
@@ -402,17 +359,65 @@ export function buildPrototypeWorld(
   addSeaStack(14, 22, 1.9, 1.6, 1.7, 2.4);
   addSeaStack(-18, 23, 2.3, 2.4, 2.1, 0.9);
 
+  // =========================================================================
+  // 9. TACTICAL GRAPPLE ANCHOR POSTS (Vertical Cliff Vaults & Pendulum Swings!)
+  // =========================================================================
+  const postGeo = new THREE.CylinderGeometry(0.14, 0.17, 1.25, 7);
+  postGeo.translate(0, 0.625, 0);
+  const ringGeo = new THREE.TorusGeometry(0.22, 0.048, 6, 14);
+  disposables.push(postGeo, ringGeo);
+
+  const addHookAnchor = (
+    x: number,
+    yBase: number,
+    z: number,
+    landOffsetX = 0,
+    landOffsetZ = 0
+  ) => {
+    const post = new THREE.Mesh(postGeo, pal.darkTimber);
+    post.position.set(x, yBase, z);
+    registerMesh(post, true, false, true, true);
+
+    const ring = new THREE.Mesh(ringGeo, pal.ironRing);
+    ring.position.set(x, yBase + 1.12, z);
+    ring.rotation.x = Math.PI * 0.5;
+    ring.castShadow = true;
+    mapGroup.add(ring);
+
+    anchors.push({
+      id: nextAnchorId++,
+      position: new THREE.Vector3(x, yBase + 1.12, z),
+      landingPos: new THREE.Vector3(x + landOffsetX, yBase, z + landOffsetZ),
+      radius: 0.42,
+      ringMesh: ring,
+    });
+  };
+
+  // Bridge Mid-Span & Rim Anchors (zip straight UP onto the Viaduct Bridge from Canyon or swing beneath!)
+  addHookAnchor(0.0, 3.42, -6.0, 0, -1.2);
+  addHookAnchor(0.0, 3.42, -9.0, 0, 1.2);
+  // West Highland Rim & Summit Edge (vertical cliff vaults + pendulum arena orbits)
+  addHookAnchor(-8.1, 3.4, -4.2, -1.1, 0);
+  addHookAnchor(-8.1, 3.4, -10.4, -1.1, 0);
+  addHookAnchor(-16.1, 5.6, 1.2, -1.0, 0.9);
+  // East Highland Rim & Overlook Spur
+  addHookAnchor(8.2, 3.4, -5.2, 1.1, -0.6);
+  addHookAnchor(8.2, 3.4, -11.5, 1.1, 0);
+  addHookAnchor(10.4, 4.3, -16.0, 1.0, -0.6);
+  // Central Meadow & Coastal Bluff swing anchors (awesome for lasso/pendulum combat!)
+  addHookAnchor(6.6, 0.6, 5.8, -0.9, 0);
+  addHookAnchor(-6.8, 0.6, -1.8, 0.9, 0.6);
+  addHookAnchor(-4.2, 1.9, 14.0, -1.0, 0.8);
+  addHookAnchor(2.1, 0.08, 23.6, 0, -1.4);
+
   return {
+    anchors,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },
   };
 }
 
-/**
- * Generates a subtle matte 1-unit prototype grid canvas texture so elevation changes,
- * slopes, and perspective angles read effortlessly without visual noise.
- */
 function createSubtlePrototypeGridTexture(): THREE.CanvasTexture {
   const size = 128;
   const canvas = document.createElement('canvas');
@@ -423,12 +428,10 @@ function createSubtlePrototypeGridTexture(): THREE.CanvasTexture {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle prototype 1-unit grid border
   ctx.strokeStyle = 'rgba(20, 22, 20, 0.13)';
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, size - 2, size - 2);
 
-  // Faint half-unit subdivision cross
   ctx.strokeStyle = 'rgba(20, 22, 20, 0.05)';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -446,9 +449,6 @@ function createSubtlePrototypeGridTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Projects world-space XZ UVs onto the top face of a BoxGeometry (1 repeat = 2 world units).
- */
 function applyWorldBoxUVs(
   geo: THREE.BoxGeometry,
   cx: number,
@@ -478,9 +478,6 @@ function applyWorldBoxUVs(
   uv.needsUpdate = true;
 }
 
-/**
- * Builds outward-facing CCW geometries for a sloped 3D ramp prism.
- */
 function createSlopedPrismGeometries(
   x0: number,
   x1: number,
@@ -494,7 +491,6 @@ function createSlopedPrismGeometries(
 ): { topGeo: THREE.BufferGeometry; sideGeo: THREE.BufferGeometry } {
   const scale = 0.5;
 
-  // Top sloped quad (CCW from above: p00 -> p01 -> p11 and p00 -> p11 -> p10)
   const topPositions = new Float32Array([
     x0, y00, z0,
     x0, y01, z1,
@@ -520,7 +516,6 @@ function createSlopedPrismGeometries(
   topGeo.setAttribute('uv', new THREE.BufferAttribute(topUVs, 2));
   topGeo.computeVertexNormals();
 
-  // Four vertical walls around the ramp perimeter (all wound CCW facing outward)
   const sideVerts: number[] = [];
   const pushQuad = (
     ax: number, ay: number, az: number,
@@ -539,42 +534,10 @@ function createSlopedPrismGeometries(
     );
   };
 
-  // -Z face (facing -Z): (x1,yb,z0) -> (x0,yb,z0) -> (x0,y00,z0) -> (x1,y10,z0)?
-  // Check cross((x0-x1,0,0), (x0-x1, y00-yb, 0)): let's check outward normal = (0, 0, -1):
-  // v1 = (-w, 0, 0), v2 = (-w, +h, 0) -> v1 x v2 = (0, 0, -w*h) -> points -Z!
-  pushQuad(
-    x1, yb, z0,
-    x0, yb, z0,
-    x0, y00, z0,
-    x1, y10, z0
-  );
-
-  // +Z face (outward normal = (0, 0, +1)):
-  // v1 = (+w, 0, 0), v2 = (+w, +h, 0) -> v1 x v2 = (0, 0, +w*h) -> points +Z!
-  pushQuad(
-    x0, yb, z1,
-    x1, yb, z1,
-    x1, y11, z1,
-    x0, y01, z1
-  );
-
-  // -X face (outward normal = (-1, 0, 0)):
-  // v1 = (0, 0, +d), v2 = (0, +h, +d) -> v1 x v2 = (-d*h, 0, 0) -> points -X!
-  pushQuad(
-    x0, yb, z0,
-    x0, yb, z1,
-    x0, y01, z1,
-    x0, y00, z0
-  );
-
-  // +X face (outward normal = (+1, 0, 0)):
-  // v1 = (0, 0, -d), v2 = (0, +h, -d) -> v1 x v2 = (+d*h, 0, 0) -> points +X!
-  pushQuad(
-    x1, yb, z1,
-    x1, yb, z0,
-    x1, y10, z0,
-    x1, y11, z1
-  );
+  pushQuad(x1, yb, z0, x0, yb, z0, x0, y00, z0, x1, y10, z0);
+  pushQuad(x0, yb, z1, x1, yb, z1, x1, y11, z1, x0, y01, z1);
+  pushQuad(x0, yb, z0, x0, yb, z1, x0, y01, z1, x0, y00, z0);
+  pushQuad(x1, yb, z1, x1, yb, z0, x1, y10, z0, x1, y11, z1);
 
   const sideGeo = new THREE.BufferGeometry();
   sideGeo.setAttribute(
